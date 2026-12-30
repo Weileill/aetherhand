@@ -65,7 +65,7 @@ let captureWhenReady = false
 let hover: HTMLElement | null = null
 let lastAim = 0
 let previousPoint: Point | undefined
-let pointer: { source: number | 'hand'; start: Point; time: number } | undefined
+let pointer: { source: number | 'hand'; start: Point } | undefined
 let raf = 0
 let lastRender = 0
 let nextRender = 0
@@ -124,8 +124,7 @@ function command(key: Command) {
     else if (lastFrame) countdown()
     else captureWhenReady = true
   } else if (key === 'snap') {
-    stage.render()
-    preview(compose(canvas, pad), false)
+    stage.capture(() => preview(compose(canvas, pad), false))
   } else show(key)
 }
 function reset() {
@@ -138,7 +137,7 @@ function reset() {
 
 function begin(source: number | 'hand', point: Point, time: number) {
   if (pointer || !menu.hidden || dialog.open || shotTimer !== undefined) return
-  pointer = { source, start: point, time }
+  pointer = { source, start: point }
   if (mode === 'throw') {
     if (table.grab(point, time)) {
       pad.classList.add('held')
@@ -158,14 +157,13 @@ function move(source: number | 'hand', point: Point, time: number) {
 }
 function end(source: number | 'hand', point: Point, time: number) {
   if (pointer?.source !== source) return
-  const { start, time: since } = pointer
+  const { start } = pointer
   pointer = undefined
   pad.classList.remove('held')
   if (mode === 'throw') {
     if (table.held) table.release(point, time)
     else if (
       source !== 'hand' &&
-      time - since < 860 &&
       start.y - point.y > 52 &&
       Math.abs(start.x - point.x) < (start.y - point.y) * 0.8
     )
@@ -526,11 +524,18 @@ document.addEventListener('keydown', (e) => {
 function render(t: number) {
   if (document.hidden) return
   raf = requestAnimationFrame(render)
+  // Keep the camera worker responsive while waiting for permission or interacting with a dialog.
+  if (dialog.open || (tracker && !lastFrame) || (!menu.hidden && !tracker)) {
+    lastRender = nextRender = 0
+    return
+  }
   if (t + 1 < nextRender) return
-  const dt = lastRender ? Math.min(0.067, (t - lastRender) / 1000) : 1 / 60
+  const elapsed = lastRender ? t - lastRender : 1000 / 60
+  const dt = Math.min(0.067, elapsed / 1000)
   lastRender = t
   nextRender = (t - nextRender < 16 ? nextRender : t) + 1000 / 60
-  if (mode === 'throw' && !dialog.open) {
+  if (stage.props.visible) {
+    stage.adapt(elapsed)
     table.update(dt)
     throwHint(!!tracker, table.held, table.aimed)
   }
@@ -541,6 +546,7 @@ function resize() {
   board.resize()
   stage.resize()
   table.resize()
+  if (stage.props.visible) table.update(0)
   updateControls()
   stage.render()
 }

@@ -123,6 +123,8 @@ test('real tracking worker and camera countdown work and assets survive an offli
   page,
   context,
 }) => {
+  // This scenario starts two independent tracking workers and performs a full offline reload.
+  test.setTimeout(120000)
   await page.goto('./')
   await page.locator('#camera').click()
   await page.locator('#agree').click()

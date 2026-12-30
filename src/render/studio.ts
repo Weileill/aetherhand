@@ -84,6 +84,9 @@ export class Studio {
   )
   private texture?: CanvasTexture
   private visible = true
+  private load = 0
+  private detail = 0
+  private fullRatio = 1
   private readonly empty = new Color('#f7f6f1')
   private readonly deskColor = new Color('#eeece7')
   private readonly shadow = plane(
@@ -145,7 +148,8 @@ export class Studio {
     const w = this.w(),
       h = this.h()
     this.portrait = w / h < 0.92
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2, Math.sqrt(3400000 / (w * h))))
+    this.fullRatio = Math.min(devicePixelRatio, 2, Math.sqrt(3400000 / (w * h)))
+    this.adjustResolution()
     this.renderer.setSize(w, h, false)
     this.camera.aspect = w / h
     const height = this.portrait ? Math.max(8, (6.15 * h) / w) : Math.max(7.6, (10.15 * h) / w)
@@ -157,15 +161,52 @@ export class Studio {
     this.camera.updateMatrixWorld()
     if (this.texture) this.fit(this.texture)
   }
+  private adjustResolution() {
+    const budget = [3400000, 1150000, 430000][this.visible ? this.detail : 0]
+    const ratio = Math.min(this.fullRatio, Math.sqrt(budget / (this.w() * this.h())))
+    if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio)
+  }
+
+  // React to sustained frame time instead of assuming that every desktop has a fast GPU.
+  // Keep the 2D ink and camera photographs independent of the 3D render budget.
+  adapt(ms: number) {
+    if (ms > 42) this.load = Math.max(0, this.load) + (ms > 80 ? 2 : 1)
+    else if (ms < 20) this.load = Math.min(0, this.load) - 1
+    else this.load = 0
+    if (this.load < 8 && this.load > -360) return
+    const next = Math.min(2, Math.max(0, this.detail + (this.load > 0 ? 1 : -1)))
+    this.load = 0
+    if (next === this.detail) return
+    this.detail = next
+    this.renderer.shadowMap.enabled = next < 2
+    this.shadow.visible = this.visible && next < 2
+    this.adjustResolution()
+  }
+
+  capture(copy: () => void) {
+    const ratio = this.renderer.getPixelRatio()
+    if (ratio !== this.fullRatio) this.renderer.setPixelRatio(this.fullRatio)
+    try {
+      this.render()
+      copy()
+    } finally {
+      if (ratio !== this.fullRatio) {
+        this.renderer.setPixelRatio(ratio)
+        this.render()
+      }
+    }
+  }
+
   setProps(visible: boolean) {
     this.visible = visible
+    this.adjustResolution()
     this.props.visible = visible
     this.refresh()
   }
   private refresh() {
     this.scene.background = this.texture ?? (this.visible ? this.deskColor : this.empty)
     this.paper.visible = this.visible && !this.texture
-    this.shadow.visible = this.visible
+    this.shadow.visible = this.visible && this.detail < 2
   }
   private fit(tex: CanvasTexture, mirror = tex.repeat.x < 0) {
     const w = this.w(),
