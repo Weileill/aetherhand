@@ -9,44 +9,70 @@ async function trace(page: Page, points: [number, number][]) {
   for (const [x, y] of points.slice(1)) await page.mouse.move(x, y, { steps: 6 })
   await page.mouse.up()
 }
-
-async function choose(page: Page, tool: string) {
-  await page.locator('#menu').click()
-  await page.locator('[data-tool="' + tool + '"]').click()
+const item = (page: Page, id: string) => page.locator('[data-tool="' + id + '"]')
+async function choose(page: Page, id: string) {
+  await page.keyboard.press('ArrowUp')
+  await item(page, id).click()
 }
-
 async function download(page: Page, id: string) {
   const [file] = await Promise.all([page.waitForEvent('download'), page.locator(id).click()])
   return readFile(await file.path())
 }
+async function grab(page: Page, x: number, y: number) {
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await expect(page.locator('#reticle')).toBeVisible()
+  await page.mouse.move(x + 52, y - 23, { steps: 6 })
+  await page.mouse.up()
+  await expect(page.locator('#reticle')).toBeHidden()
+  await expect(page.locator('#reset')).toBeVisible()
+}
 
-test('the desk works without camera access and a blank upward swipe opens six tools', async ({ page }) => {
-  const trackingRequests: string[] = []
-  page.on('request', (req) => {
-    if (/hand_landmarker|vision\.worker|\/wasm\//.test(req.url())) trackingRequests.push(req.url())
+test('a missing rear camera never silently activates the selfie camera', async ({ page }) => {
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async (c) => {
+      const constraints = c?.video as MediaTrackConstraints
+      const setting = (constraints.facingMode as ConstrainDOMStringParameters)?.exact
+      document.body.dataset.requests = (document.body.dataset.requests ?? '') + setting
+      throw new DOMException('unavailable', 'OverconstrainedError')
+    }
   })
   await page.goto('./')
-  await expect(page.locator('#current')).toHaveText('3D 投擲')
-  await trace(page, [
-    [640, 533],
-    [695, 400],
-    [820, 265],
-  ])
-  await expect(page.locator('#count')).toHaveText('1')
-  await trace(page, [
-    [115, 525],
-    [115, 271],
-  ])
-  await expect(page.locator('#float')).toBeVisible()
-  await expect(page.locator('[data-tool]')).toHaveCount(6)
-  await page.keyboard.press('Escape')
-  await page.locator('#reset').click()
-  await expect(page.locator('#count')).toHaveText('0')
-  expect(trackingRequests).toEqual([])
+  await expect(page.locator('#float')).toBeHidden()
+  await page.locator('#start').click()
+  await expect(page.locator('#fallback')).toBeVisible()
+  await expect(page.locator('body')).toHaveAttribute('data-requests', 'environment')
+  await page.locator('#try-demo').click()
+  await expect(page.locator('#lens')).toHaveText('照片試玩')
 })
 
-test('a closed drawing becomes a downloadable solid and scores a basket', async ({ page }) => {
+test('a swipe opens the tool menu, a held prank can be thrown and cleared without a camera', async ({
+  page,
+}) => {
+  const tracking: string[] = []
+  page.on('request', (req) => {
+    if (/hand_landmarker|vision\.worker|\/wasm\//.test(req.url())) tracking.push(req.url())
+  })
   await page.goto('./')
+  await page.locator('#demo').click()
+  await expect(page.locator('#float')).toBeHidden()
+  await trace(page, [
+    [400, 761],
+    [410, 504],
+  ])
+  await expect(page.locator('#tools button')).toHaveCount(7)
+  await item(page, 'throw').click()
+  await item(page, 'swirl').click()
+  await expect(page.locator('#current')).toHaveText('便便')
+  await grab(page, 400, 530)
+  await page.locator('#reset').click()
+  await expect(page.locator('#reset')).toBeHidden()
+  expect(tracking).toEqual([])
+})
+
+test('a closed drawing becomes an equipped solid and a valid GLB', async ({ page }) => {
+  await page.goto('./')
+  await page.locator('#demo').click()
   await choose(page, 'make')
   await page.getByRole('button', { name: '藍色' }).click()
   await trace(page, [
@@ -55,32 +81,26 @@ test('a closed drawing becomes a downloadable solid and scores a basket', async 
     [820, 511],
     [470, 500],
   ])
-  await expect(page.locator('#export')).toBeVisible()
-  const model = await download(page, '#export')
-  expect(model.toString('ascii', 0, 4)).toBe('glTF')
-  expect(model.readUInt32LE(4)).toBe(2)
-  expect(model.readUInt32LE(8)).toBe(model.byteLength)
-  const json = JSON.parse(model.toString('utf8', 20, 20 + model.readUInt32LE(12)))
+  await expect(page.locator('#current')).toHaveText('自塑物')
+  const glb = await download(page, '#export')
+  expect(glb.toString('ascii', 0, 4)).toBe('glTF')
+  expect(glb.readUInt32LE(4)).toBe(2)
+  expect(glb.readUInt32LE(8)).toBe(glb.byteLength)
+  const json = JSON.parse(glb.toString('utf8', 20, 20 + glb.readUInt32LE(12)))
   const geometry = json.meshes[0].primitives[0]
   const bounds = json.accessors[geometry.attributes.POSITION]
   expect(bounds.max[2] - bounds.min[2]).toBeGreaterThan(0.1)
   const rgb = json.materials[geometry.material].pbrMetallicRoughness.baseColorFactor
   expect(rgb[2]).toBeGreaterThan(rgb[0])
-  await trace(page, [
-    [640, 322],
-    [820, 265],
-  ])
-  await expect(page.locator('#count')).toHaveText('1')
-  await page.locator('#reset').click()
-  await expect(page.locator('#export')).toBeHidden()
+  await grab(page, 640, 422)
+  await choose(page, 'throw')
+  await expect(item(page, 'custom')).toBeVisible()
 })
 
-test('ink appears in a PNG capture, undo removes it and calibration converts a second distance', async ({
-  page,
-}) => {
+test('capture keeps ink and calibration converts a second distance', async ({ page }) => {
   await page.goto('./')
-  await page.keyboard.press('ArrowUp')
-  await page.locator('[data-tool="draw"]').click()
+  await page.locator('#demo').click()
+  await choose(page, 'draw')
   await trace(page, [
     [220, 270],
     [720, 270],
@@ -95,7 +115,7 @@ test('ink appears in a PNG capture, undo removes it and calibration converts a s
       c.drawImage(img, -415, -270)
       return Array.from(c.getImageData(0, 0, 1, 1).data)
     }),
-  ).toEqual([242, 113, 54, 255])
+  ).toEqual([20, 188, 236, 255])
   const png = await download(page, '#save')
   expect(png.toString('ascii', 1, 4)).toBe('PNG')
   await page.locator('#close').click()
@@ -115,28 +135,45 @@ test('ink appears in a PNG capture, undo removes it and calibration converts a s
     [600, 340],
   ])
   await expect(page.locator('#ink')).toHaveAttribute('aria-label', '距離 20.0 cm')
-  await page.locator('#pixel').click()
-  await expect(page.locator('#ink')).toHaveAttribute('aria-label', '距離 400 px')
 })
 
-test('real tracking worker and camera countdown work and assets survive an offline reload', async ({
+// Chromium's test camera has no facingMode. Verify the requested constraint,
+// then remove just that field so the rest of the real capture pipeline runs.
+async function fakeRear(page: Page) {
+  await page.addInitScript(() => {
+    const media = navigator.mediaDevices
+    const get = media.getUserMedia.bind(media)
+    media.getUserMedia = async (c) => {
+      const video = c?.video as MediaTrackConstraints
+      if (c?.audio !== false || (video.facingMode as ConstrainDOMStringParameters).exact !== 'environment')
+        throw Error('unexpected lens')
+      delete video.facingMode
+      return get(c)
+    }
+  })
+}
+test('rear camera, real tracking worker, shutter, frozen reference and offline reopening', async ({
   page,
   context,
 }) => {
-  // This scenario starts two independent tracking workers and performs a full offline reload.
   test.setTimeout(120000)
+  await fakeRear(page)
   await page.goto('./')
-  await page.locator('#camera').click()
-  await page.locator('#agree').click()
-  if (process.env.AETHERHAND_Y4M) {
-    // Use an optional moving, upward-pointing hand as the video source.
-    await expect(page.locator('#float')).toBeVisible({ timeout: 30000 })
-    await page.locator('[data-tool="photo"]').click()
-  } else {
-    await expect(page.locator('#live')).toHaveText('請將手放入鏡頭', { timeout: 30000 })
+  await page.locator('#start').click()
+  await expect(page.locator('#lens')).toHaveText('後鏡頭')
+  const ready = async () => {
+    if (process.env.AETHERHAND_Y4M) {
+      if (process.env.AETHERHAND_PINCH) {
+        await expect(page.locator('#reticle')).toBeVisible({ timeout: 30000 })
+        await expect(page.locator('#reset')).toBeVisible()
+      } else await expect(page.locator('#float')).toBeVisible({ timeout: 30000 })
+    } else await expect(page.locator('#live')).toHaveText('等待手勢', { timeout: 30000 })
+  }
+  await ready()
+  if (!process.env.AETHERHAND_Y4M) {
+    await expect(page.locator('#float')).toBeHidden()
     await choose(page, 'ruler')
     await page.locator('#freeze').click()
-    await expect(page.locator('#freeze')).toHaveAttribute('aria-pressed', 'true')
     const capture = async () => {
       await page.locator('#snapshot').click()
       const img = await download(page, '#save')
@@ -146,12 +183,11 @@ test('real tracking worker and camera countdown work and assets survive an offli
     const still = await capture()
     expect((await capture()).equals(still)).toBe(true)
     await page.locator('#freeze').click()
-    await expect(page.locator('#freeze')).toHaveAttribute('aria-pressed', 'false')
     expect((await capture()).equals(still)).toBe(false)
-    await choose(page, 'photo')
   }
+  if (await page.locator('#float').isHidden()) await page.keyboard.press('ArrowUp')
+  await item(page, 'photo').click()
   await expect(page.locator('#title')).toHaveText('相機照片')
-  await expect(page.locator('#body img')).toBeVisible()
   const png = await download(page, '#save')
   expect(png.readUInt32BE(16)).toBeGreaterThan(300)
   expect(png.readUInt32BE(20)).toBeGreaterThan(200)
@@ -164,24 +200,51 @@ test('real tracking worker and camera countdown work and assets survive an offli
     .toBe(true)
   await context.setOffline(true)
   await page.reload()
-  await expect(page.locator('#live')).toBeHidden()
-  await page.locator('#camera').click()
-  await page.locator('#agree').click()
-  if (process.env.AETHERHAND_Y4M) await expect(page.locator('#float')).toBeVisible()
-  else await expect(page.locator('#live')).toHaveText('請將手放入鏡頭')
+  await expect(page.locator('#entry')).toBeVisible()
+  await page.locator('#start').click()
+  await ready()
 })
 
-test('portrait touch controls stay on screen', async ({ page }) => {
+test('a local clip records the composite, plays back and downloads', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 720 })
+  await page.goto('./')
+  await page.locator('#demo').click()
+  await choose(page, 'clip')
+  await expect(page.locator('#record')).toBeVisible()
+  await page.mouse.move(171, 442)
+  await page.mouse.down()
+  await expect(page.locator('#reticle')).toBeVisible()
+  await page.mouse.move(211, 388, { steps: 8 })
+  await page.mouse.up()
+  await expect(page.locator('#reticle')).toBeHidden()
+  await page.locator('#record').click()
+  const video = page.locator('#replay')
+  await expect(video).toBeVisible()
+  await expect
+    .poll(() => video.evaluate((v: HTMLVideoElement) => [v.videoWidth, v.videoHeight]))
+    .toEqual([480, 720])
+  const data = await download(page, '#save')
+  expect(data.byteLength).toBeGreaterThan(5000)
+})
+
+test('phone controls stay visible and the tools remain usable in landscape', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 620 })
   await page.goto('./')
+  await page.locator('#demo').click()
   await choose(page, 'draw')
-  for (const selector of ['#menu', '#reset', '#snapshot', '#palette', '#camera', '#undo']) {
-    await expect(page.locator(selector)).toBeInViewport({ ratio: 1 })
-  }
   await trace(page, [
     [55, 262],
     [260, 361],
   ])
+  for (const selector of ['#stop', '#reset', '#snapshot', '#palette', '#lift', '#undo']) {
+    await expect(page.locator(selector)).toBeInViewport({ ratio: 1 })
+  }
   await page.locator('#reset').click()
   await expect(page.locator('#undo')).toBeDisabled()
+  await page.setViewportSize({ width: 660, height: 320 })
+  await trace(page, [
+    [311, 287],
+    [311, 112],
+  ])
+  for (const b of await page.locator('#tools button').all()) await expect(b).toBeInViewport({ ratio: 1 })
 })

@@ -1,70 +1,112 @@
-import type { Tool } from '../types'
 import { icon, type Icon } from './icons'
-
+import type { Kind } from '../models/projectiles'
+import type { Tool } from '../types'
 export const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
-export const tools = [
-  ['throw', '3D 投擲', '按住任一物件，朝籃子拋出', '捏住物件，往籃子揮動再放開'],
-  ['make', '畫出立體物件', '畫一個封閉輪廓，放開後變成玩具', '捏合畫出封閉輪廓，鬆開成形'],
-  ['draw', '空中畫筆', '按住拖曳畫畫，可切換筆色', '捏合後移動食指作畫，鬆開收筆'],
-  ['ruler', '測量距離', '拖曳連接兩點，量出畫面距離', '捏住起點，移到終點再放開'],
-  ['snap', '畫面截圖', '保存含物件、畫筆或量尺的畫面', ''],
-  ['photo', '相機拍照', '倒數三秒，拍下純相機影像', ''],
-] as const
-export const colors = ['#f27136', '#249685', '#5288dc', '#ffc143', '#9e75ca', '#292b30']
-export type Command = Tool | 'snap' | 'photo'
-function btn(id: string, ic: Icon, label: string, style = '') {
-  return `<button id="${id}" class="icon ${style}" title="${label}" aria-label="${label}">${icon(ic)}</button>`
+export const colors = ['#14bcec', '#f24583', '#ffab37', '#6dddad', '#a386ff', '#fafafa']
+export const objects: Record<Kind, string> = { ice: '冰晶', ink: '彩墨', swirl: '便便', custom: '自塑物' }
+const names: Record<Tool, string> = {
+  throw: '實景投擲',
+  make: '手繪造物',
+  draw: '空中畫筆',
+  ruler: '測量距離',
 }
-
+export type Command = Tool | Kind | 'photo' | 'snap' | 'back' | 'clip'
+const tools: [Command, string, Icon][] = [
+  ['throw', names.throw, 'throw'],
+  ['make', names.make, 'make'],
+  ['draw', names.draw, 'draw'],
+  ['ruler', names.ruler, 'ruler'],
+  ['snap', '畫面截圖', 'snap'],
+  ['photo', '相機拍照', 'photo'],
+  ['clip', '錄製短片', 'camera'],
+]
+const kinds: [Command, string, Icon][] = [
+  ['ice', objects.ice, 'ice'],
+  ['ink', objects.ink, 'ink'],
+  ['swirl', objects.swirl, 'swirl'],
+  ['custom', objects.custom, 'make'],
+  ['back', '返回工具', 'back'],
+]
+function btn(id: string, ic: Icon, label: string) {
+  return `<button class="icon" id="${id}" title="${label}" aria-label="${label}">${icon(ic)}</button>`
+}
+function entries(items: [Command, string, Icon][]) {
+  return items
+    .map(
+      ([id, name, ic], i) =>
+        `<button class="item" data-tool="${id}" style="--i:${i}"><b>${icon(ic)}</b><span>${name}</span></button>`,
+    )
+    .join('')
+}
 export function shell() {
   $('app').innerHTML = `
-  <header>
-    <div class="brand"><img src="./mark.svg" alt="" width="38" height="38"/>AetherHand</div>
-    <nav>
-      ${btn('flip', 'flip', '切換前後鏡頭')}
-      <button id="camera">${icon('camera')}<span>開啟相機</span></button>
-      <i></i>
-      ${btn('audio', 'sound', '關閉音效')}
-      ${btn('help', 'info', '使用說明')}
-      ${btn('fullscreen', 'full', '全螢幕')}
-    </nav>
-  </header>
-  <aside id="context">
-    <div id="current" aria-live="polite"></div>
-    <div id="score" aria-live="polite" aria-atomic="true">${icon('score')}<span id="count">0</span><span>次投中</span></div>
-  </aside>
-  <span id="live" hidden>等待手勢</span>
-  <button class="light" id="freeze" hidden aria-pressed="false">定格畫面</button>
-  <div id="palette" hidden>
-    ${colors.map((color, i) => `<button class="swatch" style="--color:${color}" aria-label="${['橘色', '綠色', '藍色', '黃色', '紫色', '黑色'][i]}" aria-pressed="${i === 0}">${icon('check')}</button>`).join('')}
-    <input type="range" id="size" min="2" max="24" step="1" value="7" aria-label="畫筆粗細"/>
+<div id="shade"></div>
+<header id="top">
+
+  <div id="system" hidden>
+    <span id="lens"></span>
+    <span id="live" role="status" hidden>啟動中</span>
   </div>
-  <div id="measure" hidden><button class="light" id="calibrate">校正量尺</button><button class="light" id="pixel" hidden>切回 px</button></div>
-  <button id="export" class="light" title="匯出最新的立體物件" hidden>${icon('save')}儲存 GLB</button>
-  <div id="actions">
-    ${btn('undo', 'undo', '復原上一筆', 'light')}
-    ${btn('reset', 'reset', '重設桌面', 'light')}
-    ${btn('snapshot', 'snap', '畫面截圖', 'light')}
-  </div>
-  <div id="launcher">
-    <p id="hint"></p>
-    <button id="menu" aria-haspopup="dialog" aria-expanded="false" title="食指向上滑，或按鍵盤 ↑">
-      ${icon('menu')}<span>工具選單</span><kbd>${icon('up')}</kbd>
-    </button>
-  </div>
-  <div id="float" hidden role="dialog" aria-modal="true" aria-label="工具選單">
-    <div id="choices">
-    ${tools.map(([id, title]) => `<button data-tool="${id}"><b>${icon(id)}</b><span>${title}</span></button>`).join('')}
-    ${btn('close-menu', 'close', '收起選單', 'light')}
+  <nav>
+    ${btn('audio', 'sound', '關閉音效')}
+    ${btn('help', 'info', '使用說明')}
+    ${btn('fullscreen', 'full', '全螢幕')}
+    ${btn('flip', 'flip', '切換鏡頭')}
+    ${btn('stop', 'close', '退出相機或試玩')}
+  </nav>
+</header>
+<section id="entry">
+  <div id="gateway">
+    <div id="emblem" aria-hidden="true">
+      <svg viewBox="0 0 240 240"><g fill="none" stroke="currentColor">
+        <circle cx="120" cy="120" r="100" opacity=".38"/><circle cx="120" cy="120" r="92" stroke-width="3" stroke-dasharray="0.8 6.426"/>
+        <path d="M90 32a93 93 0 0 1 60 0m58 58a93 93 0 0 1 0 60m-58 58a93 93 0 0 1-60 0M32 150a93 93 0 0 1 0-60" stroke-width="2"/>
+        <path d="M11 120h28m162 0h28M120 11v28m0 162v28"/>
+        <path d="M120 18 222 120 120 222 18 120z" opacity=".5"/>
+        <path d="m120 8 5 11-5 9-5-9zM8 120l11-5 9 5-9 5zm224 0-11-5-9 5 9 5zM120 232l5-11-5-9-5 9z" fill="#fbbe63" stroke="none"/>
+      </g></svg>
+      <img src="./mark.svg" alt="" width="96" height="96"/>
     </div>
+    <h1>AETHER<span>HAND</span></h1>
+    <p class="caption">用手勢，在眼前的世界投出立體物件</p>
+    <button id="start" class="solid">${icon('camera')}開啟後鏡頭</button>
+    <button id="demo">${icon('play')}用照片試玩</button>
   </div>
-  <div id="hand" hidden></div>
-  <div id="message" hidden role="status"></div>
-  <button id="countdown" hidden title="取消拍照"></button>
-  <dialog id="dialog" aria-labelledby="title">
-    <div class="heading"><h2 id="title"></h2>${btn('close', 'close', '關閉視窗')}</div>
-    <div id="body"></div>
-  </dialog>`
+  <footer><a href="https://commons.wikimedia.org/wiki/File:Sunset_in_Jiufen,_Taiwan_-_July_2023.jpg" target="_blank" rel="noopener">九份 · Jun Jie Yam</a><button id="privacy">相機與隱私</button></footer>
+</section>
+<div id="loading" hidden role="status">連接後鏡頭中</div>
+<section id="hud" hidden>
+  <div id="reticle" hidden aria-hidden="true"><i></i></div>
+  <div id="aux">
+    <div id="palette" class="glass" hidden>
+      ${colors.map((color, i) => `<button class="swatch" style="--color:${color}" aria-label="${['藍色', '粉色', '橙色', '綠色', '紫色', '白色'][i]}" aria-pressed="${i === 0}">${icon('check')}</button>`).join('')}
+      <input type="range" id="size" min="2" max="24" step="1" value="7" aria-label="畫筆粗細"/>
+    </div>
+    <div id="measure" hidden><button class="glass" id="calibrate">校正量尺</button><button class="glass" id="pixel" hidden>切回 px</button></div>
+    <button id="export" class="glass" hidden>${icon('save')}儲存 GLB</button>
+    <button id="freeze" class="glass" aria-pressed="false" hidden>定格</button>
+  </div>
+  <div id="current" aria-live="polite"></div>
+  <div id="lift"><div id="hint"></div><div id="slide">${icon('lift')}<span>上滑選單</span></div></div>
+  <div id="actions">
+    ${btn('undo', 'undo', '復原上一筆')}
+    ${btn('reset', 'clean', '清除畫面')}
+    ${btn('snapshot', 'shutter', '畫面截圖')}
+  </div>
+</section>
+<div id="float" hidden role="dialog" aria-modal="true" aria-label="手勢選單">
+ <div class="stack">
+   <div id="menu-title"></div>
+   <div class="entries" id="tools">${entries(tools)}</div><div class="entries" id="kinds" hidden>${entries(kinds)}</div>
+   ${btn('close-menu', 'close', '收起選單')}
+   <span id="select-help"></span>
+ </div>
+</div>
+<div id="hand" hidden></div>
+<div id="message" hidden role="status"></div>
+<button id="countdown" hidden title="取消倒數"></button>
+<button id="record" hidden>停止錄影</button>
+<dialog id="dialog" aria-labelledby="title"><div class="heading"><h2 id="title"></h2>${btn('close', 'close', '關閉視窗')}</div><div id="body"></div></dialog>`
 }
 
 export function modal(title: string, body: string) {
@@ -86,40 +128,40 @@ export function buttonLabel(b: HTMLElement, label: string) {
   b.title = label
 }
 
-export function throwHint(live: boolean, held: boolean, aimed: boolean) {
-  const next = held ? (aimed ? '已對準籃口，鬆開投擲' : '朝籃口移動，等虛線變綠') : tools[0][live ? 3 : 2]
-  const hint = $('hint')
-  if (hint.textContent !== next) hint.textContent = next
-}
-
-export function showMode(mode: Tool, live: boolean) {
-  const item = tools.find((x) => x[0] === mode)!
-  $('current').textContent = item[1]
-  $('hint').textContent = item[live ? 3 : 2]
-  $('score').hidden = mode !== 'throw'
+export function showMode(mode: Tool, kind: Kind, live: boolean) {
+  const mark: Icon = mode === 'throw' ? (kind === 'custom' ? 'make' : kind) : mode
+  $('current').innerHTML =
+    icon(mark) + '<span>' + (mode === 'throw' ? objects[kind] : names[mode]) + '</span>'
   $('undo').hidden = mode !== 'draw'
   $('measure').hidden = mode !== 'ruler'
-  $('palette').hidden = mode !== 'draw' && mode !== 'make'
+  $('palette').hidden = mode !== 'draw' && mode !== 'make' && !(mode === 'throw' && kind === 'ink')
   $('size').hidden = mode !== 'draw'
-  $('live').hidden = !live
   $('freeze').hidden = !live || mode === 'throw'
-  $('menu').querySelector('span')!.textContent = live ? '食指上滑' : '工具選單'
-  buttonLabel($('menu'), live ? '工具選單，食指向上滑' : '工具選單，或按鍵盤 ↑')
-  $('flip').hidden = !live
-  $('camera').innerHTML = icon('camera') + '<span>' + (live ? '關閉相機' : '開啟相機') + '</span>'
-  document.body.classList.toggle('camera', live)
-  buttonLabel($('reset'), mode === 'throw' ? '重設桌面' : '清除畫面')
+  $('slide').querySelector('span')!.textContent = live ? '食指上滑開選單' : '上滑選單'
+  $('select-help').textContent = live ? '指向工具，捏合選取' : '點選工具'
   document
-    .querySelectorAll('[data-tool]')
-    .forEach((b) => b.setAttribute('aria-pressed', String(b.getAttribute('data-tool') === mode)))
+    .querySelectorAll<HTMLElement>('[data-tool]')
+    .forEach((b) => b.setAttribute('aria-pressed', String([mode, kind].includes(b.dataset.tool as Tool))))
 }
-
 export function help() {
   modal(
-    '使用說明',
-    `<p>食指向上滑，即可叫出浮動選單。指向工具後，捏合拇指與食指來選取。也可點擊「工具選單」或按 ↑，按 Esc 返回。</p>
-    <div class="how">${tools.map(([id, label, mouse, finger]) => `<section>${icon(id)}<div><strong>${label}</strong><p>${finger || mouse}。</p></div></section>`).join('')}</div>
-    <p>量距離或畫圖時，按「定格畫面」可固定背景並繼續操作。量尺先顯示像素。沿已知長度畫線，再按「校正量尺」輸入公分，即可估算同一平面上的距離。</p>
-    <p>沒開鏡頭也能用滑鼠和觸控。用按住拖曳代替捏合，在空白桌面往上滑就能開選單。投中後玩具會自動回到桌面。</p><p>手繪玩具最多保留六個。可將最新作品存成 GLB 模型，離開或重設桌面前請先儲存。</p>`,
+    '手勢操作',
+    `<div class="help">
+  <p><strong>食指上滑</strong>　只伸食指，其他手指收起，向上滑叫出選單。指向一列，再捏合拇指和食指選取。選「實景投擲」可切換物件。</p>
+  <p><strong>捏合成形</strong>　保持手掌在鏡頭裡。捏住後小幅搓動讓物件變大。用鏡頭對準目標，移動手指微調準星，再鬆開。揮得越快，飛得越快。</p>
+  <p><strong>手繪造物</strong>　選色，捏合畫出封閉輪廓。鬆手成形後再次捏合即可投出。離開前可將最新造物匯出為 GLB。</p>
+  <p><strong>量尺與畫筆</strong>　可定格背景再標記。量尺依已知長度校正，僅適合估算同一平面。截圖會保留標記，拍照只留下相機原圖。</p>
+  <p><strong>錄製短片</strong>　選好物件後再選錄影，倒數三秒開始。只錄畫面，最長十秒。點「停止錄影」可提前結束，切到背景會取消。</p>
+  <p><strong>觸控與滑鼠</strong>　從底部向上滑或按 ↑ 開選單。長按、拖曳再放開即可投擲。按 Esc 返回。</p>
+  <p>落點會跟隨畫面紋理。純色表面、遮擋及快速移動會降低追蹤穩定度。</p>
+  </div>`,
+  )
+}
+export function privacy() {
+  modal(
+    '相機與隱私',
+    `<p>按下開啟後才會要求鏡頭權限。預設只啟動後鏡頭。AetherHand 在本機分析手勢與目標附近的明暗變化，不上傳影像，不開啟麥克風。離開分頁即停止相機。</p>
+  <p>MediaPipe 會將效能及使用量指標傳送給 Google。<a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">查看說明</a></p>
+  <p>練習背景為 Jun Jie Yam 拍攝的 <a href="https://commons.wikimedia.org/wiki/File:Sunset_in_Jiufen,_Taiwan_-_July_2023.jpg" target="_blank" rel="noopener">九份夕陽</a>，採 <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a> 授權。</p>`,
   )
 }

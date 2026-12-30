@@ -27,6 +27,10 @@ export async function openCamera(facing: 'user' | 'environment', signal: AbortSi
   }
   signal.addEventListener('abort', close, { once: true })
   const track = stream.getVideoTracks()[0]
+  if (facing === 'environment' && track.getSettings().facingMode === 'user') {
+    close()
+    throw new DOMException('裝置回傳了前鏡頭', 'NotFoundError')
+  }
   video.srcObject = stream
   await video.play()
   signal.throwIfAborted()

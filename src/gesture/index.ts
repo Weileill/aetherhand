@@ -6,6 +6,7 @@ export interface Finger {
   pinched: boolean
   action: 'down' | 'up' | 'cancel' | 'menu' | null
   pointing: boolean
+  palm?: number
 }
 
 const PINCH = 0.25
@@ -88,7 +89,7 @@ export class GestureEngine {
     const point = hand.tip
     if (hand.time !== timeMs) {
       this.swipe.interrupt()
-      return { point, pinched: this.pinched, pointing: false, action: null }
+      return { point, palm: hand.size, pinched: this.pinched, pointing: false, action: null }
     }
 
     let action: Finger['action'] = null
@@ -109,6 +110,6 @@ export class GestureEngine {
     const pointing = hand.pointing && hand.gap >= RELEASE && !this.pinched
     if (!pointing) this.swipe.interrupt()
     else if (this.swipe.add(point, timeMs, hand.size, width, height)) action = 'menu'
-    return { point, pinched: this.pinched, pointing, action }
+    return { point, palm: hand.size, pinched: this.pinched, pointing, action }
   }
 }

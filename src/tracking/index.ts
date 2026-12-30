@@ -11,6 +11,7 @@ export class Tracker {
   constructor(
     private readonly onFrame: (frame: CameraFrame) => void,
     private readonly onError: (error: Error) => void,
+    private readonly preview?: (video: HTMLVideoElement, mirrored: boolean) => void,
   ) {}
 
   async start(facing: 'user' | 'environment', hands: 1 | 2, delegate: 'CPU' | 'GPU' = 'CPU') {
@@ -79,7 +80,7 @@ export class Tracker {
           if (data.type === 'ready') {
             ready = true
             resolve()
-            watchFrames(video, signal, capture)
+            capture()
             return
           }
           const frame = frames.finish(data.frameId)
@@ -98,6 +99,11 @@ export class Tracker {
             fail(error)
           }
         }
+        // Display the rear camera while the first visit is still loading the model.
+        watchFrames(video, signal, () => {
+          if (ready) capture()
+          else this.preview?.(video, mirrored)
+        })
         const base = new URL(import.meta.env.BASE_URL, document.baseURI).href
         worker.postMessage({ type: 'init', base, hands, delegate } satisfies VisionRequest)
       })

@@ -2,16 +2,6 @@ import type { CameraFrame } from '../types'
 import { icon } from './icons'
 import { $, modal, tip } from './shell'
 
-export function compose(stage: HTMLCanvasElement, ink: HTMLCanvasElement) {
-  const picture = document.createElement('canvas')
-  picture.width = stage.width
-  picture.height = stage.height
-  const ctx = picture.getContext('2d')!
-  ctx.drawImage(stage, 0, 0)
-  ctx.drawImage(ink, 0, 0, picture.width, picture.height)
-  return picture
-}
-
 export function photo(frame: CameraFrame) {
   const picture = document.createElement('canvas')
   picture.width = frame.source.width

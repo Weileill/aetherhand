@@ -1,352 +1,468 @@
 import './ui/style.css'
 import type { CameraFrame, Point, Tool } from './types'
+import type { Kind } from './models/projectiles'
 import { GestureEngine } from './gesture'
 import { Tracker } from './tracking'
-import { Table } from './game/table'
+import { Throws } from './game/throws'
 import { Feedback } from './game/sound'
 import { Studio } from './render/studio'
 import { solidFromStroke } from './sketch'
-
 import { Board } from './ui/board'
+import { Clip } from './ui/recording'
 import { icon } from './ui/icons'
-import {
-  $,
-  buttonLabel,
-  colors,
-  help,
-  modal,
-  shell,
-  showMode,
-  throwHint,
-  tip,
-  type Command,
-} from './ui/shell'
-import { compose, photo, preview } from './ui/picture'
+import { $, buttonLabel, colors, help, modal, shell, showMode, tip, privacy, type Command } from './ui/shell'
+import { photo, preview } from './ui/picture'
 
 shell()
 const dialog = $<HTMLDialogElement>('dialog')
-const canvas = $<HTMLCanvasElement>('stage')
 const pad = $<HTMLCanvasElement>('ink')
+const canvas = $<HTMLCanvasElement>('stage')
+const sample = $<HTMLImageElement>('sample')
 const board = new Board(pad)
 const gestures = new GestureEngine()
 const sound = new Feedback()
 const menu = $('float')
 const cursor = $('hand')
 const cameraStatus = $('live')
-const triggers = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-tool]'))
+const triggerList = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-tool]'))
+const reticle = $('reticle')
 
-if (!canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })) {
-  $('app').innerHTML = '<div id="message">這張玩具桌需要 WebGL 2。請開啟硬體加速後重新載入。</div>'
+if (!canvas.getContext('webgl2', { antialias: true, alpha: true, powerPreference: 'high-performance' })) {
+  $('app').innerHTML = '<div id="message">需要 WebGL 2，請開啟硬體加速後重新載入。</div>'
   throw new Error('WebGL2 unavailable')
 }
-const stage = new Studio(canvas)
-const table = new Table(
-  stage,
-  (n) => {
-    $('count').textContent = String(n)
-    if (n > 0) {
-      sound.score()
-      $('score').animate(
-        [{ transform: 'scale(1)' }, { transform: 'scale(1.16)' }, { transform: 'scale(1)' }],
-        { duration: 430 },
-      )
-    }
-  },
-  (speed) => sound.bounce(speed),
-)
+const stage = new Studio(canvas, $<HTMLCanvasElement>('backdrop'))
+const field = new Throws(stage, (kind) => sound.hit(kind))
+const clip = new Clip(stage, pad)
 
+type Screen = 'home' | 'starting' | 'demo' | 'camera'
+type Facing = 'user' | 'environment'
+let screen: Screen = 'home'
 let mode: Tool = 'throw'
 let tracker: Tracker | undefined
-let facing: 'user' | 'environment' = 'user'
-let lastFrame: CameraFrame | undefined
-let still: HTMLCanvasElement | undefined
+let facing: Facing = 'environment'
+let frame: CameraFrame | undefined
+let frozen = false
 let shotTimer: number | undefined
-let captureWhenReady = false
+let submenu = false
 let hover: HTMLElement | null = null
-let lastAim = 0
-let previousPoint: Point | undefined
-let pointer: { source: number | 'hand'; start: Point } | undefined
-let raf = 0
+let hoverAt = -Infinity
+let previous: Point | undefined
+let outward: Point | undefined
+let pointer:
+  { source: number | 'hand'; start: Point; time: number; swipe: boolean; timer?: number } | undefined
 let lastRender = 0
-let nextRender = 0
+let raf = 0
 
-function updateControls() {
+function controls() {
+  const home = screen === 'home'
+  const live = screen === 'camera'
+  document.body.classList.toggle('inside', !home)
+  $('entry').hidden = !home
+  $('system').hidden = home
+  $('hud').hidden = home || screen === 'starting'
+  $('loading').hidden = screen !== 'starting'
+  $('flip').hidden = !live
+  buttonLabel($('flip'), facing === 'environment' ? '切換至前鏡頭' : '切換至後鏡頭')
+  $('stop').hidden = home
+  cameraStatus.hidden = !live
+  $('lens').textContent = screen === 'demo' ? '照片試玩' : facing === 'environment' ? '後鏡頭' : '一般鏡頭'
+  updateActions()
+}
+function updateActions() {
   $<HTMLButtonElement>('undo').disabled = !board.canUndo
   $('calibrate').textContent = board.calibrated ? '重新校正' : '校正量尺'
   $('pixel').hidden = !board.calibrated
-  $('export').hidden = mode !== 'throw' || !table.hasModel
+  $('reset').hidden =
+    mode === 'make' || (mode === 'throw' && !field.active) || (mode === 'draw' && !board.canUndo)
+  $('export').hidden = mode !== 'throw' || field.kind !== 'custom' || !field.hasModel
+  $('freeze').textContent = frozen ? '解除定格' : '定格'
+  $('freeze').setAttribute('aria-pressed', String(frozen))
+}
+function hint() {
+  const text =
+    mode === 'throw'
+      ? field.held
+        ? '對準目標，鬆開投出'
+        : tracker
+          ? '捏合成形，搓動放大'
+          : '長按成形，放開投出'
+      : mode === 'make'
+        ? '畫出封閉輪廓，鬆手成形'
+        : mode === 'draw'
+          ? tracker
+            ? '捏合畫線，鬆手收筆'
+            : '按住拖曳畫線'
+          : '連接兩點，量出距離'
+  if ($('hint').textContent !== text) $('hint').textContent = text
 }
 function show(tool: Tool) {
   cancel()
-  if (tool === 'throw' && still) unfreeze()
+  if (tool === 'throw' && frozen) unfreeze()
   mode = tool
   board.mode = tool
-  stage.setProps(tool === 'throw')
-  stage.render()
-  pad.classList.toggle('drawing', tool !== 'throw')
-  pad.classList.remove('grab')
+  stage.props.visible = tool === 'throw'
   board.paint()
-  showMode(tool, !!tracker)
-  updateControls()
+  showMode(mode, field.kind, !!tracker)
+  updateActions()
+  hint()
 }
 
 function setHover(node: HTMLElement | null) {
-  if (hover === node) return
+  if (node === hover) return
   hover?.classList.remove('hand-over')
   hover = node
   node?.classList.add('hand-over')
+  cursor.classList.toggle('target', !!node)
 }
-
-function openMenu() {
-  if (dialog.open || shotTimer !== undefined || !menu.hidden) return
+function visibleItems() {
+  return triggerList.filter((b) => !b.hidden && b.parentElement?.id === (submenu ? 'kinds' : 'tools'))
+}
+function openMenu(kinds = false, keyboard = false) {
+  if (screen === 'home' || screen === 'starting' || dialog.open || shotTimer !== undefined || clip.busy)
+    return
   cancel()
   setHover(null)
+  submenu = kinds
+  $('tools').hidden = kinds
+  $('kinds').hidden = !kinds
+  document.querySelector<HTMLElement>('[data-tool=custom]')!.hidden = !field.hasModel
+  $('menu-title').textContent = kinds ? '選擇投擲物' : '手勢選單'
   menu.hidden = false
-  $('menu').setAttribute('aria-expanded', 'true')
   $('app').classList.add('in-menu')
-  triggers.find((b) => b.dataset.tool === mode)?.focus({ preventScroll: true })
+  if (keyboard) visibleItems()[0]?.focus({ preventScroll: true })
   sound.open()
 }
 function closeMenu() {
   if (menu.hidden) return
   menu.hidden = true
   $('app').classList.remove('in-menu')
-  $('menu').setAttribute('aria-expanded', 'false')
   setHover(null)
-  $('menu').focus({ preventScroll: true })
 }
 function command(key: Command) {
+  if (key === 'throw' || key === 'back') {
+    openMenu(key === 'throw', document.activeElement?.matches(':focus-visible'))
+    return
+  }
   closeMenu()
   cancel()
   sound.click()
   if (key === 'photo') {
-    if (!tracker) consent(true)
-    else if (lastFrame) countdown()
-    else captureWhenReady = true
+    if (frame) countdown()
+    else if (tracker) tip('請等候鏡頭就緒')
+    else requestRear()
+  } else if (key === 'clip') {
+    if (!clip.supported) {
+      tip('目前瀏覽器不支援錄影，請改用畫面截圖')
+      return
+    }
+    countdown(true)
   } else if (key === 'snap') {
-    stage.capture(() => preview(compose(canvas, pad), false))
+    preview(stage.capture(pad, field.held), false)
+  } else if (key === 'ice' || key === 'swirl' || key === 'ink' || key === 'custom') {
+    field.equip(key)
+    show('throw')
   } else show(key)
 }
 function reset() {
   cancel()
-  if (mode === 'throw') table.reset()
+  if (mode === 'throw') field.clear()
   else board.clear()
   sound.click()
-  updateControls()
+  updateActions()
 }
 
-function begin(source: number | 'hand', point: Point, time: number) {
-  if (pointer || !menu.hidden || dialog.open || shotTimer !== undefined) return
-  pointer = { source, start: point }
-  if (mode === 'throw') {
-    if (table.grab(point, time)) {
-      pad.classList.add('held')
-      sound.click()
-    }
-  } else board.begin(point)
+function grab(p: Point, time: number, palm: number) {
+  field.begin({ ...p, time, palm, outward: palm ? outward : undefined })
+  sound.click()
+  hint()
 }
-function move(source: number | 'hand', point: Point, time: number) {
-  if (!menu.hidden || dialog.open) return
-  if (mode === 'throw') {
-    table.look(point)
-    if (!pointer && source !== 'hand') pad.classList.toggle('grab', table.canPick(point))
-  }
-  if (pointer?.source !== source) return
-  if (mode === 'throw') table.drag(point, time)
-  else board.drag(point)
-}
-function end(source: number | 'hand', point: Point, time: number) {
-  if (pointer?.source !== source) return
-  const { start } = pointer
-  pointer = undefined
-  pad.classList.remove('held')
-  if (mode === 'throw') {
-    if (table.held) table.release(point, time)
-    else if (
-      source !== 'hand' &&
-      start.y - point.y > 52 &&
-      Math.abs(start.x - point.x) < (start.y - point.y) * 0.8
-    )
-      openMenu()
+function begin(source: number | 'hand', p: Point, time: number, palm = 0) {
+  if (
+    pointer ||
+    !menu.hidden ||
+    dialog.open ||
+    shotTimer !== undefined ||
+    !['demo', 'camera'].includes(screen)
+  )
+    return
+  // A pointer may start an upward swipe from the bottom edge in every mode.
+  const swipe = source !== 'hand' && p.y > innerHeight - 94
+  pointer = { source, start: p, time, swipe }
+  if (swipe) return
+  if (mode !== 'throw') {
+    board.begin(p)
     return
   }
-  const outline = board.end(point)
-  if (mode === 'make' && outline) {
-    const solid = solidFromStroke(outline)
-    if (!solid) {
-      tip('畫大一點，收筆時回到起點')
-      return
-    }
-    table.create(solid, board.color)
-    show('throw')
-    sound.open()
-    tip('物件已成形，試著把它丟進籃子')
+  if (source === 'hand') grab(p, time, palm)
+  else {
+    const press = pointer
+    press.timer = window.setTimeout(() => {
+      if (press === pointer && !press.swipe) grab(press.start, time, palm)
+    }, 190)
   }
-  updateControls()
+}
+function move(source: number | 'hand', p: Point, time: number, palm = 0) {
+  if (pointer?.source !== source || !menu.hidden || dialog.open) return
+  const { start } = pointer
+  if (pointer.swipe) return
+  if (mode === 'throw') {
+    if (!field.held) {
+      if (Math.hypot(p.x - start.x, p.y - start.y) < 14) return
+      clearTimeout(pointer.timer)
+      if (start.y - p.y > Math.abs(start.x - p.x)) {
+        pointer.swipe = true
+        return
+      }
+      grab(start, pointer.time, palm)
+    }
+    field.move({ ...p, time, palm, outward: palm ? outward : undefined })
+  } else board.drag(p)
+}
+function end(source: number | 'hand', p: Point, time: number) {
+  if (pointer?.source !== source) return
+  const { start, swipe, timer } = pointer
+  clearTimeout(timer)
+  pointer = undefined
+  if (swipe || (mode === 'throw' && !field.held)) {
+    if (start.y - p.y > 44 && Math.abs(start.x - p.x) < (start.y - p.y) * 0.9) openMenu()
+    return
+  }
+  if (mode === 'throw') {
+    if (field.release(time)) sound.throw()
+    hint()
+  } else {
+    const outline = board.end(p)
+    if (mode === 'make' && outline) {
+      const solid = solidFromStroke(outline)
+      if (!solid) {
+        tip('試著畫大一點，讓頭尾相接')
+        return
+      }
+      field.create(solid, board.color)
+      show('throw')
+      sound.open()
+      tip('造物已裝備，再捏一次即可投擲')
+    }
+  }
+  updateActions()
 }
 function cancel() {
   if (!pointer) return
-  if (mode === 'throw') table.cancel()
-  else board.cancel()
+  clearTimeout(pointer.timer)
+  if (!pointer.swipe) {
+    if (mode === 'throw') field.cancel()
+    else board.cancel()
+  }
   pointer = undefined
-  pad.classList.remove('held')
+  hint()
 }
-
-function screen(e: PointerEvent) {
+function position(e: PointerEvent) {
   return { x: e.clientX, y: e.clientY }
 }
 pad.onpointerdown = (e) => {
   if (e.button !== 0 || pointer) return
   pad.setPointerCapture(e.pointerId)
-  begin(e.pointerId, screen(e), e.timeStamp)
+  begin(e.pointerId, position(e), e.timeStamp)
 }
-pad.onpointermove = (e) => move(e.pointerId, screen(e), e.timeStamp)
-pad.onpointerup = (e) => end(e.pointerId, screen(e), e.timeStamp)
+pad.onpointermove = (e) => move(e.pointerId, position(e), e.timeStamp)
+pad.onpointerup = (e) => end(e.pointerId, position(e), e.timeStamp)
 pad.onlostpointercapture = pad.onpointercancel = (e) => {
   if (pointer?.source === e.pointerId) cancel()
 }
 
 function unfreeze() {
-  still = undefined
-  $('freeze').textContent = '定格畫面'
-  $('freeze').setAttribute('aria-pressed', 'false')
+  frozen = false
   board.clearMeasurement()
-  updateControls()
-  if (lastFrame) stage.frame(lastFrame)
+  if (frame) stage.background(frame.source, frame.mirrored)
+  updateActions()
 }
-
 $('freeze').onclick = () => {
-  if (!lastFrame) {
+  if (!frame) {
     tip('請等候鏡頭就緒')
     return
   }
-  if (still) {
+  if (frozen) {
     unfreeze()
     return
   }
-  const { source } = lastFrame
-  still = document.createElement('canvas')
-  still.width = source.width
-  still.height = source.height
-  still.getContext('2d')!.drawImage(source, 0, 0)
-  stage.frame(lastFrame, still)
-  stage.render()
-  $('freeze').setAttribute('aria-pressed', 'true')
-  $('freeze').textContent = '解除定格'
-  tip('背景已固定，仍能用食指操作')
+  frozen = true
+  updateActions()
+  tip('背景已固定，手勢仍可操作')
 }
 
-function fingerFrame(frame: CameraFrame) {
-  lastFrame = frame
-  const hands = stage.frame(frame, shotTimer === undefined ? still : undefined)
-  if (captureWhenReady) countdown()
+function fingerFrame(incoming: CameraFrame) {
+  if (screen !== 'camera' && screen !== 'starting') return
+  if (screen === 'starting') cameraReady()
+  if (
+    frame &&
+    (frame.source.width !== incoming.source.width || frame.source.height !== incoming.source.height)
+  ) {
+    cancel()
+    field.clear()
+    board.clearMeasurement()
+    gestures.reset()
+  }
+  frame = incoming
+  const hands = stage.frame(incoming, frozen && !still)
+  field.observe(incoming.source, incoming.timeMs)
   if (dialog.open || shotTimer !== undefined) {
+    if (pointer?.source === 'hand') cancel()
     cursor.hidden = true
     setHover(null)
     return
   }
-  const f = gestures.update(hands, frame.timeMs, innerWidth, innerHeight)
+  const t = incoming.timeMs
+  const f = gestures.update(hands, t, innerWidth, innerHeight)
   const p = f.point
-  const t = frame.timeMs
-  cursor.hidden = !p
+  cursor.hidden = !p || (f.pinched && mode === 'throw' && menu.hidden)
+  document.body.classList.toggle('tracking', !!p)
   cameraStatus.classList.toggle('found', !!p)
-  const status = p ? (f.pinched ? '已捏合' : '追蹤中') : '請將手放入鏡頭'
+  const status = p ? (f.pinched ? '已捏合' : '追蹤中') : '等待手勢'
   if (cameraStatus.textContent !== status) cameraStatus.textContent = status
   if (!p || f.action === 'cancel') {
     if (pointer?.source === 'hand') cancel()
-    previousPoint = undefined
+    previous = undefined
     setHover(null)
     return
   }
   if (pointer && pointer.source !== 'hand') return
   cursor.style.transform = 'translate3d(' + p.x + 'px,' + p.y + 'px,0)'
   cursor.classList.toggle('gripping', f.pinched)
-  if (f.action === 'menu') {
+  if (f.action === 'menu' && menu.hidden) {
     openMenu()
+    previous = p
     return
   }
-  // Aim before closing the fingers. The tip shifts towards the thumb on pinch.
-  if (!f.pinched && !pointer) {
-    const button = document.elementFromPoint(p.x, p.y)?.closest<HTMLElement>('button:not(:disabled)') ?? null
-    if (button || t - lastAim > 140) setHover(button)
-    if (button) lastAim = t
+  if (f.pinched && hands[0]) {
+    const joint = hands[0].image
+    const dx = p.x - (joint[0] + joint[15]) * 0.5 * innerWidth
+    const dy = p.y - (joint[1] + joint[16]) * 0.5 * innerHeight
+    const length = Math.hypot(dx, dy)
+    if (length > 10) {
+      const base = f.action === 'down' ? undefined : outward
+      const x = dx / length + (base?.x ?? 0) * 1.5
+      const y = dy / length + (base?.y ?? 0) * 1.5
+      const norm = Math.hypot(x, y)
+      outward = { x: x / norm, y: y / norm }
+    } else outward = undefined
+  }
+  if (!f.pinched && !pointer && (f.pointing || t - hoverAt > 150)) {
+    // The index tip moves toward the thumb on pinch. Retain a briefly
+    // confirmed target and disallow camera/session controls by gesture.
+    const button =
+      document
+        .elementFromPoint(p.x, p.y)
+        ?.closest<HTMLElement>('#float button,#aux button,#actions button:not(:disabled)') ?? null
+    if (button || t - hoverAt > 150) setHover(button)
+    if (button) hoverAt = t
   }
   if (f.action === 'down') {
-    const chosen = hover && t - lastAim < 240 ? hover : null
+    const chosen = hover && t - hoverAt < 240 ? hover : null
     if (chosen) {
       chosen.click()
       setHover(null)
+      previous = undefined
       return
     }
     if (!menu.hidden) {
-      closeMenu()
+      previous = p
       return
     }
-    begin('hand', previousPoint ?? p, t)
+    begin('hand', mode === 'throw' ? p : (previous ?? p), t, f.palm)
   } else if (f.action === 'up') {
-    end('hand', previousPoint ?? p, t)
-  } else move('hand', p, t)
-  previousPoint = p
+    end('hand', previous ?? p, t)
+  } else move('hand', p, t, f.palm)
+  previous = p
 }
 
-function consent(takePhoto = false) {
+function requestRear() {
   modal(
-    '啟用手勢相機',
-    `<p>食指向上滑叫出選單。用食指指向物件，捏合拇指與食指抓住它，再鬆開。</p>
-  <p>影像只在裝置上處理。MediaPipe 會將效能與使用量指標傳送給 Google，供測量、除錯和改善服務。<a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">隱私說明</a></p>
-  <p>${takePhoto ? '鏡頭就緒後會倒數三秒，拍下不含 3D 物件和畫筆的照片。' : '切換到背景時會關閉鏡頭。照片和截圖只在你選擇儲存或分享後匯出。'}</p>
-  <button class="solid" id="agree">${icon('camera')}同意並開啟相機</button>`,
+    '相機拍照',
+    '<p>開啟後鏡頭後，請再次上滑選擇拍照。</p><button id="rear" class="solid">開啟後鏡頭</button>',
   )
-  $('agree').onclick = () => {
+  $('rear').onclick = () => {
     dialog.close()
-    void start(takePhoto)
+    void start('environment')
   }
 }
-
 function stop() {
+  clip.discard()
+  closeMenu()
   cancel()
   tracker?.stop()
   tracker = undefined
-  lastFrame = undefined
+  frame = undefined
+  frozen = false
   cancelShot()
-  stage.endCamera()
-  gestures.reset()
   setHover(null)
-  previousPoint = undefined
-  cursor.hidden = true
-  unfreeze()
-  show(mode)
+  previous = outward = undefined
+  document.body.classList.remove('tracking')
+  gestures.reset()
+  field.clear()
+  cursor.hidden = reticle.hidden = true
+  $('message').hidden = true
+  screen = 'home'
+  board.clearMeasurement()
+  show('throw')
+  stage.clear()
+  controls()
 }
-
-async function start(takePhoto = false) {
+function cameraReady() {
+  screen = 'camera'
+  cameraStatus.textContent = '載入手勢中'
+  controls()
+}
+async function start(side: Facing) {
   stop()
-  const fail = (e: Error) => {
-    if (tracker !== session) return
-    if (facing === 'environment') {
-      facing = 'user'
-      tip('未找到可用的後鏡頭，切回前鏡頭')
-      void start(takePhoto)
-      return
-    }
-    stop()
-    const denial = e.name === 'NotAllowedError'
-    tip(
-      denial
-        ? '尚未取得相機權限。允許後重試，或繼續觸控操作。'
-        : e.name === 'NotFoundError'
-          ? '找不到鏡頭。仍可用滑鼠和觸控操作。'
-          : e.name === 'NotReadableError'
-            ? '相機忙碌，請關閉其他使用鏡頭的程式後重試。'
-            : '相機或手勢模型無法載入，請檢查網路與瀏覽器支援。',
-      5700,
-    )
-  }
-  const session = new Tracker(fingerFrame, fail)
-  tracker = session
-  captureWhenReady = takePhoto
-  cameraStatus.textContent = '啟動鏡頭中…'
+  facing = side
+  screen = 'starting'
+  $('loading').textContent = side === 'environment' ? '連接後鏡頭中…' : '連接鏡頭中…'
   cameraStatus.classList.remove('found')
-  show(mode)
+  const fail = (error: Error) => {
+    if (tracker !== session) return
+    stop()
+    const unavailable = error.name === 'NotFoundError' || error.name === 'OverconstrainedError'
+    const alt = unavailable && side === 'environment'
+    const why =
+      error.name === 'NotAllowedError'
+        ? '請在瀏覽器允許相機權限後重試。'
+        : error.name === 'NotReadableError'
+          ? '鏡頭正被使用，請關閉其他相機程式再試。'
+          : alt
+            ? '沒有開啟前鏡頭。你可以自行切換至其他可用鏡頭，或用照片練習。'
+            : unavailable
+              ? '裝置沒有可用的相機。'
+              : '請檢查網路連線，並使用支援 WebGL 2、Worker 和 OffscreenCanvas 的瀏覽器。'
+    modal(
+      alt ? '找不到後鏡頭' : '無法啟動手勢相機',
+      `<p>${why}</p>
+       ${alt ? '<button id="fallback" class="solid">使用其他鏡頭（可能是前鏡頭）</button>' : ''}
+       <button id="retry" class="${alt ? '' : 'solid'}">重試後鏡頭</button>
+       <button id="try-demo">用照片試玩</button>`,
+    )
+    if (alt)
+      $('fallback').onclick = () => {
+        dialog.close()
+        void start('user')
+      }
+    $('retry').onclick = () => {
+      dialog.close()
+      void start('environment')
+    }
+    $('try-demo').onclick = () => {
+      dialog.close()
+      void demo()
+    }
+  }
+  const session: Tracker = new Tracker(fingerFrame, fail, (video, mirror) => {
+    if (tracker !== session) return
+    if (screen === 'starting') cameraReady()
+    stage.background(video, mirror)
+  })
+  tracker = session
+  show('throw')
+  controls()
   try {
     await session.start(facing, 1)
     if (tracker !== session) return
@@ -357,33 +473,51 @@ async function start(takePhoto = false) {
     fail(e as Error)
   }
 }
-
+async function demo() {
+  stop()
+  screen = 'demo'
+  controls()
+  show('throw')
+  try {
+    await sample.decode()
+    if (screen === 'demo') stage.background(sample)
+  } catch {
+    tip('照片載入失敗，仍可操作手勢工具')
+  }
+}
 function cancelShot() {
   clearTimeout(shotTimer)
   shotTimer = undefined
-  captureWhenReady = false
   $('countdown').hidden = true
   pad.style.visibility = ''
   document.body.classList.remove('shooting')
-  stage.setProps(mode === 'throw')
-  if (lastFrame && still) {
-    stage.frame(lastFrame, still)
-    stage.render()
-  }
+  stage.props.visible = mode === 'throw'
+  if (frozen && still) stage.background(still)
+  still = undefined
 }
-function countdown() {
-  captureWhenReady = false
+let still: HTMLCanvasElement | undefined
+function countdown(recording = false) {
   let n = 3
   const button = $('countdown')
+  if (frozen && !recording) {
+    still = document.createElement('canvas')
+    still.width = stage.backdrop.width
+    still.height = stage.backdrop.height
+    still.getContext('2d')!.drawImage(stage.backdrop, 0, 0)
+  }
   button.hidden = false
-  stage.setProps(false)
-  pad.style.visibility = 'hidden'
+  if (!recording) {
+    stage.props.visible = false
+    pad.style.visibility = 'hidden'
+  }
   document.body.classList.add('shooting')
   const tick = () => {
     if (n === 0) {
-      const frame = lastFrame
       cancelShot()
-      if (frame) {
+      if (recording) {
+        sound.open()
+        clip.start()
+      } else if (frame) {
         sound.click()
         preview(photo(frame), true)
       }
@@ -395,42 +529,39 @@ function countdown() {
   }
   tick()
 }
-
 function calibrate() {
   if (board.px < 3) {
-    tip('先在已知長度的物體兩端畫一條線')
+    tip('請先沿著已知長度的物體畫一條線')
     return
   }
   modal(
     '校正量尺',
-    `<p>剛才的線長 ${Math.round(board.px)} px，請輸入對應的實際長度。鏡頭與被量物體要保持固定，並在相同平面測量。</p>
-    <form id="scale"><label for="length">參考長度（公分）</label>
-      <input id="length" type="number" inputmode="decimal" required min=".01" max="100000" step="any" placeholder="例如 10" />
-      <button class="solid">套用比例</button>
-    </form>`,
+    `<p>剛才的線長 ${Math.round(board.px)} px，請輸入對應的實際長度。移動鏡頭或測量不同平面時請重新校正。</p>
+  <form id="scale"><label for="length">參考長度（公分）</label>
+    <input id="length" type="number" inputmode="decimal" required min=".01" max="100000" step="any" placeholder="例如 10" />
+    <button class="solid">套用比例</button>
+  </form>`,
   )
   $('scale').onsubmit = (e) => {
     e.preventDefault()
     board.calibrate($<HTMLInputElement>('length').valueAsNumber)
-    updateControls()
+    updateActions()
     dialog.close()
   }
   $('length').focus()
 }
-
 document.addEventListener('pointerdown', () => sound.unlock(), true)
-$('camera').onclick = () => (tracker ? stop() : consent())
-$('flip').onclick = () => {
-  facing = facing === 'user' ? 'environment' : 'user'
-  void start()
-}
+$('start').onclick = () => void start('environment')
+$('demo').onclick = () => void demo()
+$('stop').onclick = stop
+$('flip').onclick = () => void start(facing === 'user' ? 'environment' : 'user')
 $('countdown').onclick = cancelShot
 $('reset').onclick = reset
 $('snapshot').onclick = () => command('snap')
-$('menu').onclick = openMenu
 $('close-menu').onclick = closeMenu
 $('close').onclick = () => dialog.close()
 $('help').onclick = help
+$('privacy').onclick = privacy
 $('fullscreen').hidden = !document.fullscreenEnabled
 $('fullscreen').onclick = async () => {
   try {
@@ -450,22 +581,24 @@ $('audio').onclick = () => {
 $('calibrate').onclick = calibrate
 $('pixel').onclick = () => {
   board.calibrate(0)
-  updateControls()
+  updateActions()
 }
 $('undo').onclick = () => {
   board.undo()
-  updateControls()
+  updateActions()
 }
 $('export').onclick = async () => {
   try {
-    const url = URL.createObjectURL(await table.modelBlob())
+    const file = await field.export()
+    if (!file) return
+    const url = URL.createObjectURL(file)
     const link = document.createElement('a')
     link.href = url
     link.download = 'AetherHand-' + Date.now() + '.glb'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 15000)
   } catch {
-    tip('模型無法匯出，請再試一次')
+    tip('無法匯出模型，請再試一次')
   }
 }
 $('size').oninput = () => (board.width = +$<HTMLInputElement>('size').value)
@@ -473,7 +606,7 @@ const palette = document.querySelectorAll<HTMLButtonElement>('.swatch')
 palette.forEach(
   (b, i) =>
     (b.onclick = () => {
-      board.color = colors[i]
+      field.color = board.color = colors[i]
       palette.forEach((btn) => btn.setAttribute('aria-pressed', String(btn === b)))
     }),
 )
@@ -483,36 +616,31 @@ dialog.onclick = (e) => {
 }
 dialog.onclose = () => {
   gestures.reset()
+  previous = undefined
   if (!dialog.open) $('body').replaceChildren()
 }
 menu.onclick = (e) => {
   if (e.target === menu) closeMenu()
 }
-triggers.forEach((b, i) => {
-  b.style.setProperty('--n', String(i))
-  b.onclick = () => command(b.dataset.tool as Command)
-})
+triggerList.forEach((b) => (b.onclick = () => command(b.dataset.tool as Command)))
 document.addEventListener('keydown', (e) => {
-  if (dialog.open || e.target instanceof HTMLInputElement) return
+  if (dialog.open || e.target instanceof HTMLInputElement || screen === 'home') return
   sound.unlock()
-  if (e.key === 'Tab' && !menu.hidden) {
-    const controls = [...triggers, $<HTMLButtonElement>('close-menu')]
-    const i = controls.indexOf(document.activeElement as HTMLButtonElement)
-    controls[(i + (e.shiftKey ? -1 : 1) + controls.length) % controls.length].focus()
-    e.preventDefault()
-  }
   if (e.key === 'Escape') {
-    if (shotTimer !== undefined) cancelShot()
-    else if (!menu.hidden) closeMenu()
+    if (clip.busy) clip.stop()
+    else if (shotTimer !== undefined) cancelShot()
+    else if (!menu.hidden) submenu ? openMenu(false, true) : closeMenu()
     else if (pointer) cancel()
     else if (mode !== 'throw') show('throw')
   }
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || (e.key === 'Tab' && !menu.hidden)) {
     e.preventDefault()
-    if (menu.hidden) openMenu()
+    if (menu.hidden) openMenu(false, true)
     else {
-      const i = triggers.indexOf(document.activeElement as HTMLButtonElement)
-      triggers[(i + (e.key === 'ArrowUp' ? -1 : 1) + triggers.length) % triggers.length].focus()
+      const entries = [...visibleItems(), $<HTMLButtonElement>('close-menu')]
+      const i = entries.indexOf(document.activeElement as HTMLButtonElement)
+      const delta = e.key === 'ArrowUp' || e.shiftKey ? -1 : 1
+      entries[i < 0 ? 0 : (i + delta + entries.length) % entries.length].focus()
     }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && mode === 'draw') {
@@ -524,40 +652,36 @@ document.addEventListener('keydown', (e) => {
 function render(t: number) {
   if (document.hidden) return
   raf = requestAnimationFrame(render)
-  // Keep the camera worker responsive while waiting for permission or interacting with a dialog.
-  if (dialog.open || (tracker && !lastFrame) || (!menu.hidden && !tracker)) {
-    lastRender = nextRender = 0
-    return
-  }
-  if (t + 1 < nextRender) return
-  const elapsed = lastRender ? t - lastRender : 1000 / 60
-  const dt = Math.min(0.067, elapsed / 1000)
+  if (screen === 'home' || t - lastRender < 14) return
+  const dt = t - lastRender
   lastRender = t
-  nextRender = (t - nextRender < 16 ? nextRender : t) + 1000 / 60
-  if (stage.props.visible) {
-    stage.adapt(elapsed)
-    table.update(dt)
-    throwHint(!!tracker, table.held, table.aimed)
+  const active = field.active
+  const mark = field.update(t)
+  if (active !== field.active) updateActions()
+  reticle.hidden = !mark
+  if (mark) {
+    reticle.style.transform =
+      'translate3d(' + mark.x + 'px,' + mark.y + 'px,0) scale(' + (1 + field.strength * 0.32) + ')'
   }
-  if (stage.props.visible || (tracker && (!still || shotTimer !== undefined))) stage.render()
+  stage.render(field.held, dt)
+  clip.frame(t)
 }
 function resize() {
+  if (clip.busy) clip.stop()
   cancel()
   board.resize()
   stage.resize()
-  table.resize()
-  if (stage.props.visible) table.update(0)
-  updateControls()
-  stage.render()
+  updateActions()
 }
 function pause() {
   cancelAnimationFrame(raf)
   cancel()
+  clip.discard()
   if (tracker) stop()
 }
 function resume() {
   cancelAnimationFrame(raf)
-  nextRender = lastRender = 0
+  lastRender = 0
   resize()
   raf = requestAnimationFrame(render)
 }
@@ -574,6 +698,7 @@ canvas.addEventListener('webglcontextlost', (e) => {
 })
 canvas.addEventListener('webglcontextrestored', resume)
 show('throw')
+controls()
 resume()
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
