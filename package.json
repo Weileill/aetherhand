@@ -1,6 +1,6 @@
 {
   "name": "aetherhand",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "1.5.0",
+    "cannon-es": "0.20.0",
     "three": "0.188.0"
   },
   "devDependencies": {

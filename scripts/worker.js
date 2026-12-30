@@ -5,7 +5,13 @@ const url = (name) => new URL(name, root).href
 const resources = new Set([...manifest.shell, ...manifest.tracking].map(url))
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(current).then((cache) => cache.addAll(manifest.shell.map(url))))
+  e.waitUntil(
+    (async () => {
+      const cache = await caches.open(current)
+      await cache.addAll(manifest.shell.map((name) => new Request(url(name), { cache: 'reload' })))
+      await self.skipWaiting()
+    })(),
+  )
 })
 
 self.addEventListener('activate', (e) => {

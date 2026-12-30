@@ -1,526 +1,578 @@
-import './ui/base.css'
-import './ui/panels.css'
-import { GestureEngine, type GestureState } from './gesture'
+import './ui/style.css'
+import type { CameraFrame, Point, Tool } from './types'
+import { GestureEngine } from './gesture'
 import { Tracker } from './tracking'
-import { Sound } from './audio'
-import type { CameraFrame, Point, Spell } from './types'
-import { Stage } from './render/stage'
-import { catalog, elements } from './ui/catalog'
+import { Table } from './game/table'
+import { Feedback } from './game/sound'
+import { Studio } from './render/studio'
+import { solidFromStroke } from './sketch'
+
+import { Board } from './ui/board'
 import { icon } from './ui/icons'
-import { el, guideEntry, modal, shell, showSkill, toast } from './ui/shell'
-import { Wheel } from './ui/wheel'
-import { Recording } from './ui/recording'
+import {
+  $,
+  buttonLabel,
+  colors,
+  help,
+  modal,
+  shell,
+  showMode,
+  throwHint,
+  tip,
+  type Command,
+} from './ui/shell'
+import { compose, photo, preview } from './ui/picture'
 
 shell()
-const canvas = el<HTMLCanvasElement>('stage')
-const dialog = el<HTMLDialogElement>('dialog')
-const motion = matchMedia('(prefers-reduced-motion: reduce)')
-const sound = new Sound()
+const dialog = $<HTMLDialogElement>('dialog')
+const canvas = $<HTMLCanvasElement>('stage')
+const pad = $<HTMLCanvasElement>('ink')
+const board = new Board(pad)
 const gestures = new GestureEngine()
-const recording = new Recording(canvas, sound)
-let muted = false
-let index = 0
-let live = false
+const sound = new Feedback()
+const menu = $('float')
+const cursor = $('hand')
+const cameraStatus = $('live')
+const triggers = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-tool]'))
+
+if (!canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })) {
+  $('app').innerHTML = '<div id="message">這張玩具桌需要 WebGL 2。請開啟硬體加速後重新載入。</div>'
+  throw new Error('WebGL2 unavailable')
+}
+const stage = new Studio(canvas)
+const table = new Table(
+  stage,
+  (n) => {
+    $('count').textContent = String(n)
+    if (n > 0) {
+      sound.score()
+      $('score').animate(
+        [{ transform: 'scale(1)' }, { transform: 'scale(1.16)' }, { transform: 'scale(1)' }],
+        { duration: 430 },
+      )
+    }
+  },
+  (speed) => sound.bounce(speed),
+)
+
+let mode: Tool = 'throw'
 let tracker: Tracker | undefined
-let state: GestureState | null = null
 let facing: 'user' | 'environment' = 'user'
-let hands: 1 | 2 = 1
-let selectedElement = 0
-let castAt = 0
-let releasedAt = 0
-let lastSlash = 0
-let lastStats = 0
+let lastFrame: CameraFrame | undefined
+let still: HTMLCanvasElement | undefined
+let shotTimer: number | undefined
+let captureWhenReady = false
+let hover: HTMLElement | null = null
+let lastAim = 0
+let previousPoint: Point | undefined
+let pointer: { source: number | 'hand'; start: Point; time: number } | undefined
 let raf = 0
-let lastStep = 0
-let prev = 0
-let deadline = 0
-let startPoint: Point | null = null
-let lastInference = 0
-let latency = 0
-let sequence = 0
-let pointer = -1
-const selected = () => catalog[index]
-const setStatus = (s: string) => {
-  if (el('status').textContent !== s) el('status').textContent = s
-}
-const wheel = new Wheel((i) => {
-  selectElement(i)
-  if (live) closeMenu()
-  else choose(3)
-}, closeMenu)
+let lastRender = 0
+let nextRender = 0
 
-function setup() {
-  if (!canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' })) {
-    el('app').innerHTML =
-      '<section class="showcase"><h2>需要 WebGL 2</h2><p>請開啟瀏覽器硬體加速，或改用支援 WebGL 2 的裝置。</p><div class="actions"><a href="./aetherhand.mp4" class="primary">觀看招式展示</a></div></section>'
-    throw new Error('WebGL 2 unavailable')
-  }
-  return new Stage(canvas)
+function updateControls() {
+  $<HTMLButtonElement>('undo').disabled = !board.canUndo
+  $('calibrate').textContent = board.calibrated ? '重新校正' : '校正量尺'
+  $('pixel').hidden = !board.calibrated
+  $('export').hidden = mode !== 'throw' || !table.hasModel
 }
-const stage = setup()
-stage.soft = motion.matches
-document.body.classList.toggle('soft', stage.soft)
-
-function selectElement(i: number) {
-  selectedElement = i
-  stage.orbTint = elements[i].rgb
-  toast('元素球已切換為「' + elements[i].label + '」', 1650)
+function show(tool: Tool) {
+  cancel()
+  if (tool === 'throw' && still) unfreeze()
+  mode = tool
+  board.mode = tool
+  stage.setProps(tool === 'throw')
+  stage.render()
+  pad.classList.toggle('drawing', tool !== 'throw')
+  pad.classList.remove('grab')
+  board.paint()
+  showMode(tool, !!tracker)
+  updateControls()
 }
 
-function clear() {
-  state = null
-  wheel.hide()
-  gestures.reset()
-  stage.clear()
-  sound.sustain(null, 0)
-  startPoint = null
-  pointer = -1
-  stage.preview.goal.x = stage.preview.goal.y = 0
-  releasedAt = 0
+function setHover(node: HTMLElement | null) {
+  if (hover === node) return
+  hover?.classList.remove('hand-over')
+  hover = node
+  node?.classList.add('hand-over')
 }
 
+function openMenu() {
+  if (dialog.open || shotTimer !== undefined || !menu.hidden) return
+  cancel()
+  setHover(null)
+  menu.hidden = false
+  $('menu').setAttribute('aria-expanded', 'true')
+  $('app').classList.add('in-menu')
+  triggers.find((b) => b.dataset.tool === mode)?.focus({ preventScroll: true })
+  sound.open()
+}
 function closeMenu() {
-  wheel.hide()
-  sound.play('cancel')
+  if (menu.hidden) return
+  menu.hidden = true
+  $('app').classList.remove('in-menu')
+  $('menu').setAttribute('aria-expanded', 'false')
+  setHover(null)
+  $('menu').focus({ preventScroll: true })
+}
+function command(key: Command) {
+  closeMenu()
+  cancel()
+  sound.click()
+  if (key === 'photo') {
+    if (!tracker) consent(true)
+    else if (lastFrame) countdown()
+    else captureWhenReady = true
+  } else if (key === 'snap') {
+    stage.render()
+    preview(compose(canvas, pad), false)
+  } else show(key)
+}
+function reset() {
+  cancel()
+  if (mode === 'throw') table.reset()
+  else board.clear()
+  sound.click()
+  updateControls()
 }
 
-function menu() {
-  wheel.show(live)
-  sound.play('menu')
-}
-
-function slice(a: Point, b: Point, power: number) {
-  stage.cut(a, b, power)
-  sound.play('cut', power)
-  lastSlash = performance.now()
-}
-
-function autoSlash(second = false) {
-  const pv = stage.preview
-  const { x, y } = pv.center,
-    r = pv.size
-  const slope = second ? 0.85 : -0.6
-  slice({ x: x - r, y: y - r * slope }, { x: x + r, y: y + r * slope }, 1)
-}
-
-function choose(next: number, quiet = false) {
-  index = (next + catalog.length) % catalog.length
-  showSkill(index)
-  if (live) {
-    toast(selected().action)
-    return
-  }
-  clear()
-  castAt = performance.now()
-  lastStep = 0
-  const id = selected().id
-  if (id === 'menu') menu()
-  else if (id === 'cut') autoSlash()
-  else if (!quiet) sound.play(id)
-}
-
-function release(crush = false) {
-  if (releasedAt) return
-  sound.play('release', state?.power ?? 1)
-  sound.sustain(null, 0)
-  stage.release(crush)
-  releasedAt = performance.now()
-}
-
-function pointCast(p: Point) {
-  if (live) {
-    if (state?.active === 'shield') {
-      stage.hit(p)
-      sound.play('impact')
+function begin(source: number | 'hand', point: Point, time: number) {
+  if (pointer || !menu.hidden || dialog.open || shotTimer !== undefined) return
+  pointer = { source, start: point, time }
+  if (mode === 'throw') {
+    if (table.grab(point, time)) {
+      pad.classList.add('held')
+      sound.click()
     }
+  } else board.begin(point)
+}
+function move(source: number | 'hand', point: Point, time: number) {
+  if (!menu.hidden || dialog.open) return
+  if (mode === 'throw') {
+    table.look(point)
+    if (!pointer && source !== 'hand') pad.classList.toggle('grab', table.canPick(point))
+  }
+  if (pointer?.source !== source) return
+  if (mode === 'throw') table.drag(point, time)
+  else board.drag(point)
+}
+function end(source: number | 'hand', point: Point, time: number) {
+  if (pointer?.source !== source) return
+  const { start, time: since } = pointer
+  pointer = undefined
+  pad.classList.remove('held')
+  if (mode === 'throw') {
+    if (table.held) table.release(point, time)
+    else if (
+      source !== 'hand' &&
+      time - since < 860 &&
+      start.y - point.y > 52 &&
+      Math.abs(start.x - point.x) < (start.y - point.y) * 0.8
+    )
+      openMenu()
     return
   }
-  const id = selected().id
-  if (id === 'cut') {
-    if (startPoint && Math.hypot(p.x - startPoint.x, p.y - startPoint.y) > 28) slice(startPoint, p, 1)
-    else autoSlash(!lastStep++)
-  } else if (id === 'shield') {
-    stage.hit(p)
-    sound.play('impact')
-  } else if (id !== 'menu') release(id === 'orb')
-}
-
-function pointerDown(e: PointerEvent) {
-  if (dialog.open || wheel.open || pointer !== -1) return
-  startPoint = { x: e.clientX, y: e.clientY }
-  pointer = e.pointerId
-  canvas.setPointerCapture(pointer)
-}
-canvas.onpointerdown = pointerDown
-canvas.onpointermove = (e) => {
-  if (pointer !== e.pointerId || !startPoint || live || selected().id === 'cut') return
-  const goal = stage.preview.goal
-  goal.x = Math.min(innerWidth * 0.21, Math.max(-innerWidth * 0.33, e.clientX - startPoint.x))
-  goal.y = Math.min(innerHeight * 0.21, Math.max(-innerHeight * 0.16, e.clientY - startPoint.y))
-}
-function resetDrag() {
-  pointer = -1
-  startPoint = null
-  stage.preview.goal.x = stage.preview.goal.y = 0
-}
-canvas.onpointerup = (e) => {
-  if (e.pointerId !== pointer) return
-  pointCast({ x: e.clientX, y: e.clientY })
-  resetDrag()
-}
-canvas.onpointercancel = resetDrag
-
-function onCamera(frame: CameraFrame) {
-  if (!live) return
-  const hands = stage.frame(frame)
-  lastInference = frame.inferenceMs
-  latency = performance.now() - frame.timeMs
-  if (dialog.open) {
-    state = null
-    gestures.reset()
-    return
-  }
-  const before = state
-  state = gestures.update(hands, frame.timeMs, innerWidth, innerHeight, wheel.open)
-  if (wheel.open) wheel.track(state.points[8], state.pose === 'pinch')
-  for (const event of state.events) {
-    switch (event.type) {
-      case 'cut':
-        slice(event.from, event.to, event.power)
-        break
-      case 'menu':
-        menu()
-        break
-      case 'close':
-        closeMenu()
-        break
-      case 'confirm':
-        wheel.confirm()
-        break
-      case 'clear':
-        clear()
-        return
-      case 'record':
-        recording.toggle()
-        break
-      case 'release':
-        release(event.mode === 'crush')
-        break
-    }
-  }
-  if (state.active && state.active !== before?.active) {
-    releasedAt = 0
-    sound.play(state.active, state.power)
-  }
-  const name = catalog.find((s) => s.id === state!.active)?.title
-  let hint = selected().action
-  if (!state.points.length) hint = '把手放進鏡頭，張掌停住即可展開護盾'
-  if (state.pose === 'thumbUp') hint = '保持拇指朝上即可' + (recording.busy ? '停止錄影' : '倒數錄影')
-  if (state.stroke.length) hint = '用食指畫一個完整的圓'
-  if (performance.now() - lastSlash < 1120) hint = '空間切割'
-  if (name) hint = name
-  if (state.active === 'orb')
-    hint = elements[selectedElement].label + '元素球 · ' + Math.round(state.power * 100) + '%'
-  if (state.active === 'sigil') hint = '畫陣詠唱 · ' + state.layers + ' 層，推掌釋放'
-  if (wheel.open) hint = wheel.label ? '捏合以選擇「' + wheel.label + '」' : '張掌向旁揮可關閉'
-  setStatus(hint)
-}
-
-function leave() {
-  sequence++
-  recording.stop()
-  tracker?.stop()
-  tracker = undefined
-  live = false
-  document.body.classList.remove('live')
-  el('mode').textContent = '招式預覽'
-  stage.endCamera()
-  choose(index, true)
-}
-
-async function start() {
-  const id = ++sequence
-  tracker?.stop()
-  clear()
-  live = true
-  stage.endCamera()
-  document.body.classList.add('live')
-  el('mode').textContent = '相機模式'
-  setStatus('正在啟動相機與手部追蹤…')
-  const fail = (error: Error) => {
-    if (id !== sequence) return
-    if (facing === 'environment') {
-      facing = 'user'
-      toast('後鏡頭無法使用，已切回前鏡頭。')
-      void start()
+  const outline = board.end(point)
+  if (mode === 'make' && outline) {
+    const solid = solidFromStroke(outline)
+    if (!solid) {
+      tip('畫大一點，收筆時回到起點')
       return
     }
-    leave()
-    const message =
-      error.name === 'NotAllowedError'
-        ? '未取得相機權限。可在瀏覽器的網站設定允許使用相機，或繼續預覽招式。'
-        : error.name === 'NotFoundError'
-          ? '找不到相機，你仍可使用下方招式預覽。'
-          : error.name === 'NotReadableError'
-            ? '無法讀取相機，請關閉其他正在使用鏡頭的程式後重試。'
-            : error.message
-    toast(message, 6000)
+    table.create(solid, board.color)
+    show('throw')
+    sound.open()
+    tip('物件已成形，試著把它丟進籃子')
   }
-  tracker = new Tracker(onCamera, fail)
-  try {
-    await tracker.start(facing, hands)
-    if (id === sequence) {
-      setStatus('請把手放進鏡頭')
-      if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-        void navigator.serviceWorker.ready.then((reg) => reg.active?.postMessage('cache-tracking'))
-      }
-    }
-  } catch (err) {
-    fail(err as Error)
-  }
+  updateControls()
+}
+function cancel() {
+  if (!pointer) return
+  if (mode === 'throw') table.cancel()
+  else board.cancel()
+  pointer = undefined
+  pad.classList.remove('held')
 }
 
-function consent() {
-  modal(
-    '啟動相機',
-    `
-    <p>將手掌放進鏡頭，張開五指停住就能展開護盾。所有招式都可用一隻手完成。</p>
-    <p>影像只在裝置上處理，不會上傳。MediaPipe 會將效能與使用量指標傳送給 Google，用於測量、除錯與改善服務。
-    <a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">隱私說明</a></p>
-    <label class="field">使用方式<select id="hands"><option value="1">手持 · 單手</option><option value="2">立架 · 追蹤雙手</option></select></label>
-    <p>特效包含強光。可開啟柔和模式降低亮度與閃動。</p>
-    <label class="field">柔和模式<input type="checkbox" id="soft"></label>
-    <button id="consent" class="primary">${icon('camera')}同意並開啟相機</button>`,
-  )
-  setSoft()
-  el<HTMLSelectElement>('hands').value = String(hands)
-  el('consent').onclick = () => {
-    hands = el<HTMLSelectElement>('hands').value === '1' ? 1 : 2
-    dialog.close()
-    void start()
-  }
+function screen(e: PointerEvent) {
+  return { x: e.clientX, y: e.clientY }
+}
+pad.onpointerdown = (e) => {
+  if (e.button !== 0 || pointer) return
+  pad.setPointerCapture(e.pointerId)
+  begin(e.pointerId, screen(e), e.timeStamp)
+}
+pad.onpointermove = (e) => move(e.pointerId, screen(e), e.timeStamp)
+pad.onpointerup = (e) => end(e.pointerId, screen(e), e.timeStamp)
+pad.onlostpointercapture = pad.onpointercancel = (e) => {
+  if (pointer?.source === e.pointerId) cancel()
 }
 
-function setSoft() {
-  const soft = el<HTMLInputElement>('soft')
-  soft.checked = stage.soft
-  soft.onchange = () => {
-    stage.soft = soft.checked
-    document.body.classList.toggle('soft', stage.soft)
-  }
+function unfreeze() {
+  still = undefined
+  $('freeze').textContent = '定格畫面'
+  $('freeze').setAttribute('aria-pressed', 'false')
+  board.clearMeasurement()
+  updateControls()
+  if (lastFrame) stage.frame(lastFrame)
 }
 
-function settings() {
-  modal(
-    '設定',
-    `
-    <label class="field">柔和模式<input type="checkbox" id="soft"></label>
-    <label class="field">顯示效能資訊<input type="checkbox" id="debug"></label>
-    <label class="field">元素球<select id="element">${elements.map((e, i) => `<option value="${i}">${e.label}</option>`).join('')}</select></label>
-    <p>錄影會倒數 3 秒，最長 30 秒。只錄製施法畫面和特效音，不收錄麥克風或操作按鈕。</p>
-    <button id="film" class="primary">${icon(recording.busy ? 'stop' : 'record')}${recording.busy ? '停止錄影' : '倒數錄影'}</button>`,
-  )
-  setSoft()
-  const debug = el<HTMLInputElement>('debug')
-  debug.checked = !el('stats').hidden
-  debug.onchange = () => (el('stats').hidden = !debug.checked)
-  const element = el<HTMLSelectElement>('element')
-  element.value = String(selectedElement)
-  element.onchange = () => selectElement(Number(element.value))
-  el('film').onclick = () => {
-    dialog.close()
-    recording.toggle()
-  }
-}
-
-function guide() {
-  modal(
-    '招式圖鑑',
-    `<p>${live ? '所有手勢都已開放。選擇招式可切換畫面提示。' : '選一招進入預覽。點擊或拖曳畫面即可試玩。'}</p>
-    <div>${catalog.map(guideEntry).join('')}</div>
-    <p><strong>倒數錄影</strong>　對鏡頭比讚並停住一秒，倒數三秒後開始錄影。再次比讚可停止。把手移出畫面 1.5 秒即可清除特效。</p>`,
-  )
-  dialog.querySelectorAll<HTMLButtonElement>('[data-show]').forEach(
-    (b, i) =>
-      (b.onclick = () => {
-        dialog.close()
-        choose(i)
-      }),
-  )
-}
-
-function syncSound() {
-  sound.mute(muted || document.hidden)
-  const button = el('sound')
-  button.title = muted ? '開啟音效' : '關閉音效'
-  button.setAttribute('aria-label', button.title)
-  button.innerHTML = icon(muted ? 'mute' : 'volume')
-}
-document.addEventListener('pointerdown', () => sound.unlock(), { capture: true })
-el('dismiss').onclick = () => dialog.close()
-dialog.onclick = (e) => {
-  if (e.target === dialog) dialog.close()
-}
-dialog.onclose = () => {
-  if (!dialog.open) el('content').replaceChildren()
-}
-el('enter').onclick = consent
-el('exit').onclick = leave
-el('cast').onclick = () => {
-  if (selected().id === 'shield') {
-    stage.hit(stage.preview.center)
-    sound.play('impact')
-  } else if (['lightning', 'orb', 'sigil'].includes(selected().id)) {
-    if (releasedAt) choose(index)
-    else release(selected().id === 'orb')
-  } else choose(index)
-  if (selected().id !== 'menu') toast(selected().demo, 2100)
-}
-el('settings').onclick = settings
-el('guide').onclick = guide
-el('previous').onclick = () => choose(index - 1)
-el('next').onclick = () => choose(index + 1)
-el('flip').onclick = () => {
-  if (recording.busy) {
-    toast('請先停止錄影再切換鏡頭。')
+$('freeze').onclick = () => {
+  if (!lastFrame) {
+    tip('請等候鏡頭就緒')
     return
   }
+  if (still) {
+    unfreeze()
+    return
+  }
+  const { source } = lastFrame
+  still = document.createElement('canvas')
+  still.width = source.width
+  still.height = source.height
+  still.getContext('2d')!.drawImage(source, 0, 0)
+  stage.frame(lastFrame, still)
+  stage.render()
+  $('freeze').setAttribute('aria-pressed', 'true')
+  $('freeze').textContent = '解除定格'
+  tip('背景已固定，仍能用食指操作')
+}
+
+function fingerFrame(frame: CameraFrame) {
+  lastFrame = frame
+  const hands = stage.frame(frame, shotTimer === undefined ? still : undefined)
+  if (captureWhenReady) countdown()
+  if (dialog.open || shotTimer !== undefined) {
+    cursor.hidden = true
+    setHover(null)
+    return
+  }
+  const f = gestures.update(hands, frame.timeMs, innerWidth, innerHeight)
+  const p = f.point
+  const t = frame.timeMs
+  cursor.hidden = !p
+  cameraStatus.classList.toggle('found', !!p)
+  const status = p ? (f.pinched ? '已捏合' : '追蹤中') : '請將手放入鏡頭'
+  if (cameraStatus.textContent !== status) cameraStatus.textContent = status
+  if (!p || f.action === 'cancel') {
+    if (pointer?.source === 'hand') cancel()
+    previousPoint = undefined
+    setHover(null)
+    return
+  }
+  if (pointer && pointer.source !== 'hand') return
+  cursor.style.transform = 'translate3d(' + p.x + 'px,' + p.y + 'px,0)'
+  cursor.classList.toggle('gripping', f.pinched)
+  if (f.action === 'menu') {
+    openMenu()
+    return
+  }
+  // Aim before closing the fingers. The tip shifts towards the thumb on pinch.
+  if (!f.pinched && !pointer) {
+    const button = document.elementFromPoint(p.x, p.y)?.closest<HTMLElement>('button:not(:disabled)') ?? null
+    if (button || t - lastAim > 140) setHover(button)
+    if (button) lastAim = t
+  }
+  if (f.action === 'down') {
+    const chosen = hover && t - lastAim < 240 ? hover : null
+    if (chosen) {
+      chosen.click()
+      setHover(null)
+      return
+    }
+    if (!menu.hidden) {
+      closeMenu()
+      return
+    }
+    begin('hand', previousPoint ?? p, t)
+  } else if (f.action === 'up') {
+    end('hand', previousPoint ?? p, t)
+  } else move('hand', p, t)
+  previousPoint = p
+}
+
+function consent(takePhoto = false) {
+  modal(
+    '啟用手勢相機',
+    `<p>食指向上滑叫出選單。用食指指向物件，捏合拇指與食指抓住它，再鬆開。</p>
+  <p>影像只在裝置上處理。MediaPipe 會將效能與使用量指標傳送給 Google，供測量、除錯和改善服務。<a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">隱私說明</a></p>
+  <p>${takePhoto ? '鏡頭就緒後會倒數三秒，拍下不含 3D 物件和畫筆的照片。' : '切換到背景時會關閉鏡頭。照片和截圖只在你選擇儲存或分享後匯出。'}</p>
+  <button class="solid" id="agree">${icon('camera')}同意並開啟相機</button>`,
+  )
+  $('agree').onclick = () => {
+    dialog.close()
+    void start(takePhoto)
+  }
+}
+
+function stop() {
+  cancel()
+  tracker?.stop()
+  tracker = undefined
+  lastFrame = undefined
+  cancelShot()
+  stage.endCamera()
+  gestures.reset()
+  setHover(null)
+  previousPoint = undefined
+  cursor.hidden = true
+  unfreeze()
+  show(mode)
+}
+
+async function start(takePhoto = false) {
+  stop()
+  const fail = (e: Error) => {
+    if (tracker !== session) return
+    if (facing === 'environment') {
+      facing = 'user'
+      tip('未找到可用的後鏡頭，切回前鏡頭')
+      void start(takePhoto)
+      return
+    }
+    stop()
+    const denial = e.name === 'NotAllowedError'
+    tip(
+      denial
+        ? '尚未取得相機權限。允許後重試，或繼續觸控操作。'
+        : e.name === 'NotFoundError'
+          ? '找不到鏡頭。仍可用滑鼠和觸控操作。'
+          : e.name === 'NotReadableError'
+            ? '相機忙碌，請關閉其他使用鏡頭的程式後重試。'
+            : '相機或手勢模型無法載入，請檢查網路與瀏覽器支援。',
+      5700,
+    )
+  }
+  const session = new Tracker(fingerFrame, fail)
+  tracker = session
+  captureWhenReady = takePhoto
+  cameraStatus.textContent = '啟動鏡頭中…'
+  cameraStatus.classList.remove('found')
+  show(mode)
+  try {
+    await session.start(facing, 1)
+    if (tracker !== session) return
+    if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+      void navigator.serviceWorker.ready.then((reg) => reg.active?.postMessage('cache-tracking'))
+    }
+  } catch (e) {
+    fail(e as Error)
+  }
+}
+
+function cancelShot() {
+  clearTimeout(shotTimer)
+  shotTimer = undefined
+  captureWhenReady = false
+  $('countdown').hidden = true
+  pad.style.visibility = ''
+  document.body.classList.remove('shooting')
+  stage.setProps(mode === 'throw')
+  if (lastFrame && still) {
+    stage.frame(lastFrame, still)
+    stage.render()
+  }
+}
+function countdown() {
+  captureWhenReady = false
+  let n = 3
+  const button = $('countdown')
+  button.hidden = false
+  stage.setProps(false)
+  pad.style.visibility = 'hidden'
+  document.body.classList.add('shooting')
+  const tick = () => {
+    if (n === 0) {
+      const frame = lastFrame
+      cancelShot()
+      if (frame) {
+        sound.click()
+        preview(photo(frame), true)
+      }
+      return
+    }
+    button.textContent = String(n--)
+    sound.click()
+    shotTimer = window.setTimeout(tick, 1000)
+  }
+  tick()
+}
+
+function calibrate() {
+  if (board.px < 3) {
+    tip('先在已知長度的物體兩端畫一條線')
+    return
+  }
+  modal(
+    '校正量尺',
+    `<p>剛才的線長 ${Math.round(board.px)} px，請輸入對應的實際長度。鏡頭與被量物體要保持固定，並在相同平面測量。</p>
+    <form id="scale"><label for="length">參考長度（公分）</label>
+      <input id="length" type="number" inputmode="decimal" required min=".01" max="100000" step="any" placeholder="例如 10" />
+      <button class="solid">套用比例</button>
+    </form>`,
+  )
+  $('scale').onsubmit = (e) => {
+    e.preventDefault()
+    board.calibrate($<HTMLInputElement>('length').valueAsNumber)
+    updateControls()
+    dialog.close()
+  }
+  $('length').focus()
+}
+
+document.addEventListener('pointerdown', () => sound.unlock(), true)
+$('camera').onclick = () => (tracker ? stop() : consent())
+$('flip').onclick = () => {
   facing = facing === 'user' ? 'environment' : 'user'
   void start()
 }
-el('sound').onclick = () => {
-  muted = !muted
-  syncSound()
-  sound.play('click')
-}
-el('reset').onclick = () => {
-  clear()
-  sound.play('cancel')
-  toast('已清除特效')
-}
-el('air').onclick = () => (wheel.open ? closeMenu() : menu())
-el('full').hidden = !document.fullscreenEnabled
-el('full').onclick = async () => {
+$('countdown').onclick = cancelShot
+$('reset').onclick = reset
+$('snapshot').onclick = () => command('snap')
+$('menu').onclick = openMenu
+$('close-menu').onclick = closeMenu
+$('close').onclick = () => dialog.close()
+$('help').onclick = help
+$('fullscreen').hidden = !document.fullscreenEnabled
+$('fullscreen').onclick = async () => {
   try {
     if (document.fullscreenElement) await document.exitFullscreen()
     else await document.documentElement.requestFullscreen()
   } catch {
-    toast('此瀏覽器目前無法切換全螢幕。')
+    tip('無法切換全螢幕')
   }
 }
-document.querySelectorAll<HTMLButtonElement>('.skill').forEach((b, i) => (b.onclick = () => choose(i)))
-
-window.addEventListener('keydown', (e) => {
-  if (dialog.open || e.altKey || e.ctrlKey || e.metaKey) return
+$('audio').onclick = () => {
+  sound.enabled = !sound.enabled
+  buttonLabel($('audio'), sound.enabled ? '關閉音效' : '開啟音效')
+  $('audio').innerHTML = icon(sound.enabled ? 'sound' : 'muted')
   sound.unlock()
-  if (e.key === 'Escape') {
-    if (live) {
-      if (wheel.open) closeMenu()
-      else leave()
-    }
-    return
+  sound.click()
+}
+$('calibrate').onclick = calibrate
+$('pixel').onclick = () => {
+  board.calibrate(0)
+  updateControls()
+}
+$('undo').onclick = () => {
+  board.undo()
+  updateControls()
+}
+$('export').onclick = async () => {
+  try {
+    const url = URL.createObjectURL(await table.modelBlob())
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'AetherHand-' + Date.now() + '.glb'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 15000)
+  } catch {
+    tip('模型無法匯出，請再試一次')
   }
-  if (e.key === 'ArrowRight') choose(index + 1)
-  else if (e.key === 'ArrowLeft') choose(index - 1)
-  else if (/^[1-6]$/.test(e.key)) choose(Number(e.key) - 1)
-  else if (e.key === ' ' && !live && e.target === document.body) {
+}
+$('size').oninput = () => (board.width = +$<HTMLInputElement>('size').value)
+const palette = document.querySelectorAll<HTMLButtonElement>('.swatch')
+palette.forEach(
+  (b, i) =>
+    (b.onclick = () => {
+      board.color = colors[i]
+      palette.forEach((btn) => btn.setAttribute('aria-pressed', String(btn === b)))
+    }),
+)
+
+dialog.onclick = (e) => {
+  if (e.target === dialog) dialog.close()
+}
+dialog.onclose = () => {
+  gestures.reset()
+  if (!dialog.open) $('body').replaceChildren()
+}
+menu.onclick = (e) => {
+  if (e.target === menu) closeMenu()
+}
+triggers.forEach((b, i) => {
+  b.style.setProperty('--n', String(i))
+  b.onclick = () => command(b.dataset.tool as Command)
+})
+document.addEventListener('keydown', (e) => {
+  if (dialog.open || e.target instanceof HTMLInputElement) return
+  sound.unlock()
+  if (e.key === 'Tab' && !menu.hidden) {
+    const controls = [...triggers, $<HTMLButtonElement>('close-menu')]
+    const i = controls.indexOf(document.activeElement as HTMLButtonElement)
+    controls[(i + (e.shiftKey ? -1 : 1) + controls.length) % controls.length].focus()
     e.preventDefault()
-    choose(index)
+  }
+  if (e.key === 'Escape') {
+    if (shotTimer !== undefined) cancelShot()
+    else if (!menu.hidden) closeMenu()
+    else if (pointer) cancel()
+    else if (mode !== 'throw') show('throw')
+  }
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    e.preventDefault()
+    if (menu.hidden) openMenu()
+    else {
+      const i = triggers.indexOf(document.activeElement as HTMLButtonElement)
+      triggers[(i + (e.key === 'ArrowUp' ? -1 : 1) + triggers.length) % triggers.length].focus()
+    }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && mode === 'draw') {
+    e.preventDefault()
+    $('undo').click()
   }
 })
 
 function render(t: number) {
   if (document.hidden) return
-  // Preserve fractional timing on high-refresh panels (90, 120, 144 Hz).
-  if (prev && t + 1 < deadline) {
-    raf = requestAnimationFrame(render)
-    return
-  }
-  deadline = (prev && t - deadline < 16 ? deadline : t) + 1000 / 60
-  const dt = prev ? Math.min(1, (t - prev) * 0.001) : 1 / 60
-  prev = t
-  const id = selected().id
-  const elapsed = t - castAt
-  if (!live) {
-    if (id === 'cut' && !dialog.open && !stage.soft) {
-      if (!lastStep && elapsed > 490 && t - lastSlash > 460) {
-        autoSlash(true)
-        lastStep++
-      }
-      if (t - lastSlash > 2450) {
-        lastStep = 0
-        castAt = t
-        autoSlash()
-      }
-    }
-    if (releasedAt && t - releasedAt > 940) {
-      releasedAt = 0
-      castAt = t
-      sound.play(id, 0.42)
-    }
-  }
-  const sustaining: Spell | null = live ? (state?.active ?? null) : elapsed < 4800 ? id : null
-  sound.sustain(
-    dialog.open || releasedAt ? null : sustaining,
-    live ? (state?.power ?? 0) : Math.min(1, elapsed / 1250),
-  )
-  stage.draw(dt, live ? null : id, state, wheel.open, recording.recorder.recording)
-  if (!el('stats').hidden && t - lastStats > 350) {
-    lastStats = t
-    el('stats').textContent =
-      stage.quality.fps +
-      ' FPS   ' +
-      ['L', 'M', 'H'][stage.quality.level] +
-      (live
-        ? '\n推論 ' +
-          lastInference.toFixed(1) +
-          ' ms\n擷取到結果 ' +
-          latency.toFixed(1) +
-          ' ms\n' +
-          (state?.pose ?? '')
-        : '')
-  }
   raf = requestAnimationFrame(render)
+  if (t + 1 < nextRender) return
+  const dt = lastRender ? Math.min(0.067, (t - lastRender) / 1000) : 1 / 60
+  lastRender = t
+  nextRender = (t - nextRender < 16 ? nextRender : t) + 1000 / 60
+  if (mode === 'throw' && !dialog.open) {
+    table.update(dt)
+    throwHint(!!tracker, table.held, table.aimed)
+  }
+  if (stage.props.visible || (tracker && (!still || shotTimer !== undefined))) stage.render()
+}
+function resize() {
+  cancel()
+  board.resize()
+  stage.resize()
+  table.resize()
+  updateControls()
+  stage.render()
 }
 function pause() {
   cancelAnimationFrame(raf)
-  if (live) leave()
-  else recording.stop()
-  sound.mute(true)
+  cancel()
+  if (tracker) stop()
 }
-window.addEventListener('resize', () => stage.resize())
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) pause()
-  else {
-    syncSound()
-    prev = 0
-    cancelAnimationFrame(raf)
-    raf = requestAnimationFrame(render)
-  }
-})
+function resume() {
+  cancelAnimationFrame(raf)
+  nextRender = lastRender = 0
+  resize()
+  raf = requestAnimationFrame(render)
+}
+window.addEventListener('resize', resize)
 window.addEventListener('pagehide', pause)
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) resume()
+})
+document.addEventListener('visibilitychange', () => (document.hidden ? pause() : resume()))
 canvas.addEventListener('webglcontextlost', (e) => {
   e.preventDefault()
   pause()
-  toast('圖形處理中斷，正在恢復。')
-})
-function resume() {
-  stage.resize()
-  syncSound()
-  prev = 0
-  cancelAnimationFrame(raf)
-  raf = requestAnimationFrame(render)
-}
-window.addEventListener('pageshow', (event) => {
-  if (event.persisted) resume()
+  tip('正在恢復 3D 場景')
 })
 canvas.addEventListener('webglcontextrestored', resume)
-syncSound()
-choose(0, true)
-raf = requestAnimationFrame(render)
+show('throw')
+resume()
+
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (event) => {
-    if (event.data === 'offline-unavailable') toast('追蹤模型暫時無法離線使用。')
+    if (event.data === 'offline-unavailable') tip('暫時無法快取手勢模型')
   })
-  navigator.serviceWorker.register('./sw.js').catch(() => toast('無法啟用離線快取。'))
+  navigator.serviceWorker.register('./sw.js').catch(() => tip('無法啟用離線快取'))
 }

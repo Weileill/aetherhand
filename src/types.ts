@@ -19,4 +19,4 @@ export interface Point {
   y: number
 }
 
-export type Spell = 'lightning' | 'cut' | 'shield' | 'orb' | 'sigil' | 'menu' | 'record'
+export type Tool = 'throw' | 'draw' | 'make' | 'ruler'

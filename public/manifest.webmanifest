@@ -1,13 +1,13 @@
 {
-  "name":"AetherHand · 手勢魔法",
-  "short_name":"AetherHand",
-  "start_url":"./",
-  "display":"standalone",
-  "theme_color":"#071225",
-  "background_color":"#071225",
-  "icons":[
-    {"src":"./icon-192.png","sizes":"192x192","type":"image/png"},
-    {"src":"./icon-512.png","sizes":"512x512","type":"image/png"},
-    {"src":"./mark.svg","sizes":"any","type":"image/svg+xml"}
+  "name": "AetherHand · 手勢遊樂場",
+  "short_name": "AetherHand",
+  "start_url": "./",
+  "display": "standalone",
+  "theme_color": "#f6f5f1",
+  "background_color": "#f6f5f1",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "./mark.svg", "sizes": "any", "type": "image/svg+xml" }
   ]
 }

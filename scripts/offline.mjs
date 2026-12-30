@@ -1,4 +1,4 @@
-import { copyFile, readdir, readFile, writeFile } from 'node:fs/promises'
+import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { relative, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,7 +14,7 @@ for (const file of (await readdir(dist, { recursive: true, withFileTypes: true }
   f.isFile(),
 )) {
   const path = relative(fileURLToPath(dist), join(file.parentPath, file.name)).replaceAll('\\', '/')
-  if (path === 'sw.js' || path === 'aetherhand.mp4') continue
+  if (path === 'sw.js') continue
   digest.update(path).update(await readFile(new URL(path, dist)))
   if (path.startsWith('wasm/') && !/\.(js|wasm)$/.test(path)) continue
   if (/^(models\/|wasm\/|assets\/vision\.worker)/.test(path)) tracking.push(path)
@@ -24,5 +24,3 @@ const worker = await readFile(new URL('./worker.js', import.meta.url), 'utf8')
 const version = digest.update(worker).digest('hex').slice(0, 14)
 const lists = JSON.stringify({ shell, tracking, version })
 await writeFile(new URL('sw.js', dist), 'const manifest=' + lists + '\n' + worker)
-// The optional showcase is streamed on demand, never pre-cached.
-await copyFile(new URL('../docs/aetherhand.mp4', import.meta.url), new URL('aetherhand.mp4', dist))

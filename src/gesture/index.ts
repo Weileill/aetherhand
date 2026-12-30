@@ -1,267 +1,114 @@
-import { HandTracker, distance, type Hand, type Pose } from '../hand'
-import { spells } from '../spell'
-import type { Point, RawHand, Spell } from '../types'
-import { Motion } from './motion'
-import { fitCircle, recognizeRune, type Circle } from './stroke'
+import { HandTracker } from '../hand'
+import type { Point, RawHand } from '../types'
 
-export type GestureEvent =
-  | { type: 'cut'; from: Point; to: Point; power: number }
-  | {
-      type: 'release'
-      spell: 'orb' | 'sigil'
-      mode: 'push' | 'crush'
-      center: Point
-      power: number
-      layers: number
-      radius: number
+export interface Finger {
+  point: Point | null
+  pinched: boolean
+  action: 'down' | 'up' | 'cancel' | 'menu' | null
+  pointing: boolean
+}
+
+const PINCH = 0.25
+const RELEASE = 0.4
+
+class UpSwipe {
+  private samples: { point: Point; time: number }[] = []
+  private peak: number | null = null
+  private blockedUntil = -Infinity
+
+  reset(until = -Infinity) {
+    this.samples.length = 0
+    this.peak = null
+    this.blockedUntil = until
+  }
+
+  add(point: Point, time: number, size: number, width: number, height: number) {
+    const minimum = Math.min(48, Math.min(width, height) * 0.095)
+    const travel = Math.max(minimum, Math.min(size * 0.72, height * 0.17))
+    if (this.peak !== null) {
+      this.peak = Math.min(this.peak, point.y)
+      // A single long motion should never toggle the menu twice.
+      if (point.y - this.peak < 0.45 * travel) return false
+      this.peak = null
     }
-  | { type: 'menu' | 'confirm' | 'close' | 'record' | 'clear' }
+    if (time < this.blockedUntil) return false
 
-export interface GestureState {
-  pose: Pose
-  points: Point[]
-  center: Point
-  palmSize: number
-  active: Spell | null
-  power: number
-  stroke: Point[]
-  layers: number
-  radius: number
-  events: GestureEvent[]
+    while (this.samples.length && time - this.samples[0].time > 340) this.samples.shift()
+    this.samples.push({ point, time })
+    let length = 0
+    let largestStep = 0
+    for (let i = this.samples.length - 2; i >= 0; i--) {
+      const start = this.samples[i]
+      const next = this.samples[i + 1].point
+      const dy = start.point.y - next.y
+      length += Math.hypot(start.point.x - next.x, dy)
+      largestStep = Math.max(largestStep, dy)
+      const rise = start.point.y - point.y
+      // Reject a single tracking jump followed by the filter settling.
+      if (largestStep > 0.84 * rise || time - start.time < 45 || rise < travel) continue
+      if (rise < 0.8 * length || Math.abs(start.point.x - point.x) > 0.67 * rise) continue
+      this.reset(time + 550)
+      this.peak = point.y
+      return true
+    }
+    return false
+  }
+
+  interrupt() {
+    this.samples.length = 0
+    this.peak = null
+  }
 }
 
 export class GestureEngine {
   private tracker = new HandTracker()
-  private motion = new Motion()
-  private id = 0
-  private lastSeen = -Infinity
-  private menu = false
-  private closing = false
-  private bladeArmed = false
-  private pinchedAt = Infinity
-  private confirmed = false
-  private recorded = false
-  private lastThumb = -Infinity
-  private lastFist = -Infinity
-  private cooldown = -Infinity
-  private nextShield = -Infinity
-  private nextBurst = -Infinity
-  private active: Spell | null = null
-  private startedAt = 0
-  private sustainedAt = 0
-  private stroke: Point[] = []
-  private lastStroke = -Infinity
-  private circle: Circle | null = null
-  private layers = 0
+  private swipe = new UpSwipe()
+  private owner: number | null = null
+  private pinched = false
+  private waitForOpen = false
 
   reset() {
     this.tracker.reset()
-    this.stop()
-    this.id = 0
-    this.recorded = this.menu = this.closing = false
-    this.cooldown = this.lastSeen = this.lastThumb = this.nextShield = this.nextBurst = -Infinity
+    this.swipe.reset()
+    this.owner = null
+    this.pinched = this.waitForOpen = false
   }
 
-  private stop(until = -Infinity) {
-    this.motion.reset()
-    this.active = null
-    this.circle = null
-    this.stroke = []
-    this.layers = 0
-    this.lastFist = this.lastStroke = -Infinity
-    this.confirmed = this.bladeArmed = false
-    this.pinchedAt = Infinity
-    this.cooldown = Math.max(this.cooldown, until)
-  }
-
-  private power(time: number) {
-    if (this.active === 'orb') return Math.min(1, 0.2 + ((time - this.startedAt) * 0.8) / spells.orb.chargeMs)
-    if (this.active === 'sigil') return this.layers / spells.sigil.maxLayers
-    return this.active ? 1 : 0
-  }
-
-  update(hands: RawHand[], timeMs: number, width: number, height: number, menuOpen: boolean): GestureState {
+  update(hands: RawHand[], timeMs: number, width: number, height: number): Finger {
     const hand = this.tracker.update(hands, timeMs, width, height)
-    const events: GestureEvent[] = []
-    if (menuOpen !== this.menu) {
-      this.stop()
-      this.menu = menuOpen
-      this.closing = false
+    if (!hand || (this.owner !== null && this.owner !== hand.id)) {
+      const action = this.owner === null ? null : 'cancel'
+      if (this.pinched) this.waitForOpen = true
+      this.owner = null
+      this.pinched = false
+      this.swipe.interrupt()
+      return { point: null, pinched: false, pointing: false, action }
     }
-    if (hand && !hand.predicted) {
-      if (this.id !== hand.id) {
-        if (this.circle) this.motion.reset()
-        else this.stop()
-        this.id = hand.id
-      }
-      this.lastSeen = timeMs
-      this.motion.add(hand, timeMs)
-      if (menuOpen) this.updateMenu(hand, timeMs, events)
-      else if (timeMs >= this.cooldown) this.cast(hand, timeMs, events)
-    } else if (!hand && this.lastSeen !== -Infinity) {
-      if (timeMs - this.lastSeen >= 1500) {
-        this.reset()
-        events.push({ type: 'clear' })
-      } else if (!this.circle) {
-        this.stop()
-      }
+    this.owner = hand.id
+    const point = hand.tip
+    if (hand.time !== timeMs) {
+      this.swipe.interrupt()
+      return { point, pinched: this.pinched, pointing: false, action: null }
     }
 
-    return {
-      pose: hand?.pose ?? 'none',
-      points: hand?.points ?? [],
-      center: this.circle?.center ?? hand?.center ?? { x: width / 2, y: height / 2 },
-      palmSize: hand?.size ?? 0,
-      active: this.active,
-      power: this.power(timeMs),
-      stroke: this.stroke,
-      layers: this.layers,
-      radius: this.circle?.radius ?? 0,
-      events,
-    }
-  }
-
-  private updateMenu(hand: Hand, time: number, events: GestureEvent[]) {
-    if (this.closing) return
-    if (hand.pinch && hand.pose !== 'fist') {
-      this.pinchedAt = Math.min(time, this.pinchedAt)
-      if (!this.confirmed && time - this.pinchedAt >= 55) {
-        this.confirmed = true
-        events.push({ type: 'confirm' })
+    let action: Finger['action'] = null
+    if (hand.gap >= RELEASE) {
+      this.waitForOpen = false
+      if (this.pinched) {
+        this.pinched = false
+        action = 'up'
+        // Opening a pinch quickly straightens the index finger upwards.
+        // Start a fresh stroke only after this release motion has ended.
+        this.swipe.reset(timeMs + 260)
       }
-    } else {
-      this.confirmed = false
-      this.pinchedAt = Infinity
-    }
-    if (hand.pose === 'open' || hand.pose === 'chop') {
-      const swipe = this.motion.swipe(4)
-      if (swipe && Math.abs(swipe.x) > 0.75) {
-        events.push({ type: 'close' })
-        this.closing = true
-        this.stop(time + spells.menu.cooldownMs)
-      }
-    }
-  }
-
-  private begin(spell: Spell, time: number) {
-    this.active = spell
-    this.startedAt = this.sustainedAt = time
-    this.lastFist = -Infinity
-    this.stroke = []
-  }
-
-  private cast(hand: Hand, time: number, events: GestureEvent[]) {
-    const { pose, center, size } = hand
-    const { heldMs, stillMs } = this.motion
-    if (time - this.lastThumb > 300) this.recorded = false
-    if (pose === spells.record.pose) this.lastThumb = time
-    if (pose !== spells.menu.pose) this.bladeArmed = false
-    else if (stillMs >= spells.menu.holdMs) this.bladeArmed = true
-
-    if (this.active === 'orb' || this.active === 'sigil') {
-      const crush = this.active === 'orb' && pose === 'fist' && time - this.sustainedAt <= 200
-      if (crush || this.motion.pushed()) {
-        events.push({
-          type: 'release',
-          spell: this.active,
-          mode: crush ? 'crush' : 'push',
-          center: this.circle?.center ?? center,
-          power: this.power(time),
-          layers: this.layers,
-          radius: this.circle?.radius ?? size,
-        })
-        this.stop(time + spells[this.active].cooldownMs)
-        return
-      }
-      if (this.circle) {
-        this.draw(hand, time)
-        return
-      }
-      if (pose === spells.orb.pose) this.sustainedAt = time
-      if (time - this.sustainedAt <= 360) return
-      this.active = null
+    } else if (!this.pinched && !this.waitForOpen && hand.gap <= PINCH) {
+      this.pinched = true
+      action = 'down'
     }
 
-    if (pose === 'fist' && heldMs >= spells.lightning.holdMs) this.lastFist = time
-    if (this.active) {
-      if (pose === 'open' && (this.active === 'lightning' || hand.facing)) this.sustainedAt = time
-      if (time - this.sustainedAt <= 110 && pose !== 'chop') return
-      // Only cool down the spell that ended. A closing hand may already
-      // be arming a burst, or a shield may be turning into a cut.
-      if (this.active === 'lightning') this.nextBurst = time + spells.lightning.cooldownMs
-      else this.nextShield = time + spells.shield.cooldownMs
-      this.active = null
-    }
-
-    if (
-      pose === spells.lightning.pose &&
-      time >= this.nextBurst &&
-      time - this.lastFist <= spells.lightning.windowMs
-    ) {
-      this.begin('lightning', time)
-    } else if (
-      pose === spells.shield.pose &&
-      time >= this.nextShield &&
-      hand.facing &&
-      stillMs >= spells.shield.holdMs
-    ) {
-      this.begin('shield', time)
-    } else if (pose === spells.orb.pose && heldMs >= spells.orb.holdMs) {
-      this.begin('orb', time)
-    } else if (pose === spells.record.pose && stillMs >= spells.record.holdMs && !this.recorded) {
-      this.recorded = true
-      events.push({ type: 'record' })
-    } else if (this.bladeArmed) {
-      const swipe = this.motion.swipe(spells.menu.minSpeed)
-      if (swipe && swipe.y > 0.77) {
-        events.push({ type: 'menu' })
-        this.stop(time + spells.menu.cooldownMs)
-      }
-    } else if (pose === spells.cut.pose) {
-      const swipe = this.motion.swipe(spells.cut.minSpeed)
-      if (swipe) {
-        // Require lateral motion relative to the middle finger.
-        const m = hand.points[9],
-          t = hand.points[12]
-        const across = (t.x - m.x) * swipe.y - (t.y - m.y) * swipe.x
-        if (Math.abs(across) > 0.5 * distance(m, t)) {
-          events.push({ type: 'cut', from: swipe.from, to: swipe.to, power: swipe.power })
-          this.stop(time + spells.cut.cooldownMs)
-        }
-      }
-    } else {
-      this.draw(hand, time)
-    }
-  }
-
-  private draw(hand: Hand, time: number) {
-    if (this.circle && (this.layers >= spells.sigil.maxLayers || time - this.startedAt < 200)) return
-    const point = hand.points[8]
-    const last = this.stroke[this.stroke.length - 1]
-    const pause = time - this.lastStroke
-    // Do not restart the dwell timer as the filtered tip settles.
-    const threshold = this.circle && pause > 85 ? 0.1 : 0.055
-    const moving = hand.pose === spells.sigil.pose && (!last || distance(point, last) > hand.size * threshold)
-    if (this.circle && last && pause > 220) {
-      if (recognizeRune(this.stroke, this.circle.radius)) this.layers++
-      this.stroke = []
-      return
-    }
-    if (!this.circle && pause > 350) this.stroke = []
-    if (!moving) return
-    if (this.circle && distance(point, this.circle.center) > this.circle.radius * 1.13) {
-      this.stroke = []
-      return
-    }
-    this.lastStroke = time
-    this.stroke.push(point)
-    if (this.stroke.length > 160) this.stroke.shift()
-    if (!this.circle) {
-      this.circle = fitCircle(this.stroke, hand.size)
-      if (this.circle) {
-        this.begin('sigil', time)
-        this.layers = 1
-      }
-    }
+    const pointing = hand.pointing && hand.gap >= RELEASE && !this.pinched
+    if (!pointing) this.swipe.interrupt()
+    else if (this.swipe.add(point, timeMs, hand.size, width, height)) action = 'menu'
+    return { point, pinched: this.pinched, pointing, action }
   }
 }

@@ -1,75 +1,158 @@
-import { test, expect } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 
-test('preview is camera-free, all shaders compile, and the element menu works', async ({ page, context }) => {
-  const errors: string[] = [],
-    tracking: string[] = []
-  page.on('pageerror', (error) => errors.push(error.message))
-  page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(m.text())
-  })
-  page.on('request', (r) => {
-    if (/vision\.worker|\.wasm|\.task/.test(r.url())) tracking.push(r.url())
+test.use({ viewport: { width: 1280, height: 800 } })
+
+async function trace(page: Page, points: [number, number][]) {
+  await page.mouse.move(...points[0])
+  await page.mouse.down()
+  for (const [x, y] of points.slice(1)) await page.mouse.move(x, y, { steps: 6 })
+  await page.mouse.up()
+}
+
+async function choose(page: Page, tool: string) {
+  await page.locator('#menu').click()
+  await page.locator('[data-tool="' + tool + '"]').click()
+}
+
+async function download(page: Page, id: string) {
+  const [file] = await Promise.all([page.waitForEvent('download'), page.locator(id).click()])
+  return readFile(await file.path())
+}
+
+test('the desk works without camera access and a blank upward swipe opens six tools', async ({ page }) => {
+  const trackingRequests: string[] = []
+  page.on('request', (req) => {
+    if (/hand_landmarker|vision\.worker|\/wasm\//.test(req.url())) trackingRequests.push(req.url())
   })
   await page.goto('./')
-  await expect(page.locator('h1')).toHaveText('指間雷電')
-  for (const [i, title] of ['指間雷電', '空間切割', '六角護盾', '元素球', '畫陣詠唱', '系統降臨'].entries()) {
-    await page.keyboard.press(String(i + 1))
-    await expect(page.locator('h1')).toHaveText(title)
-    await page.evaluate(
-      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-    )
-  }
-  await page.getByRole('button', { name: '冰', exact: true }).click()
-  await expect(page.locator('h1')).toHaveText('元素球')
-  await page.locator('#stage').click({ position: { x: 696, y: 272 } })
-  await page.getByRole('button', { name: '設定' }).click()
-  await expect(page.locator('#element')).toHaveValue('1')
+  await expect(page.locator('#current')).toHaveText('3D 投擲')
+  await trace(page, [
+    [640, 533],
+    [695, 400],
+    [820, 265],
+  ])
+  await expect(page.locator('#count')).toHaveText('1')
+  await trace(page, [
+    [115, 525],
+    [115, 271],
+  ])
+  await expect(page.locator('#float')).toBeVisible()
+  await expect(page.locator('[data-tool]')).toHaveCount(6)
   await page.keyboard.press('Escape')
-  await page.locator('#enter').click()
-  await expect(page.getByRole('dialog')).toContainText('MediaPipe')
-  await page.keyboard.press('Escape')
-  await page.evaluate(() => navigator.serviceWorker.ready)
-  expect(tracking).toEqual([])
-  expect(errors).toEqual([])
-  await context.setOffline(true)
-  await page.reload()
-  await expect(page.locator('h1')).toHaveText('指間雷電')
+  await page.locator('#reset').click()
+  await expect(page.locator('#count')).toHaveText('0')
+  expect(trackingRequests).toEqual([])
 })
 
-test('portrait layout and hand-held controls remain usable', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 667 })
+test('a closed drawing becomes a downloadable solid and scores a basket', async ({ page }) => {
   await page.goto('./')
-  await page.locator('[data-index="5"]').click()
-  await page.locator('[data-element="2"]').click()
-  for (const item of ['#enter', '#cast', '#skills', '#settings', '#guide']) {
-    await expect(page.locator(item)).toBeInViewport({ ratio: 1 })
-  }
-  await page.locator('#guide').click()
-  await page.locator('[data-show="3"]').click()
-  await expect(page.locator('h1')).toHaveText('元素球')
-  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(375)
+  await choose(page, 'make')
+  await page.getByRole('button', { name: '藍色' }).click()
+  await trace(page, [
+    [470, 500],
+    [695, 212],
+    [820, 511],
+    [470, 500],
+  ])
+  await expect(page.locator('#export')).toBeVisible()
+  const model = await download(page, '#export')
+  expect(model.toString('ascii', 0, 4)).toBe('glTF')
+  expect(model.readUInt32LE(4)).toBe(2)
+  expect(model.readUInt32LE(8)).toBe(model.byteLength)
+  const json = JSON.parse(model.toString('utf8', 20, 20 + model.readUInt32LE(12)))
+  const geometry = json.meshes[0].primitives[0]
+  const bounds = json.accessors[geometry.attributes.POSITION]
+  expect(bounds.max[2] - bounds.min[2]).toBeGreaterThan(0.1)
+  const rgb = json.materials[geometry.material].pbrMetallicRoughness.baseColorFactor
+  expect(rgb[2]).toBeGreaterThan(rgb[0])
+  await trace(page, [
+    [640, 322],
+    [820, 265],
+  ])
+  await expect(page.locator('#count')).toHaveText('1')
+  await page.locator('#reset').click()
+  await expect(page.locator('#export')).toBeHidden()
 })
 
-test('camera session, real worker, local clip and cached model', async ({ page, context }) => {
-  const failures: string[] = []
-  page.on('pageerror', (e) => failures.push(e.message))
+test('ink appears in a PNG capture, undo removes it and calibration converts a second distance', async ({
+  page,
+}) => {
   await page.goto('./')
-  const start = async () => {
-    await page.locator('#enter').click()
-    await page.locator('#consent').click()
-    await expect(page.locator('#mode')).toHaveText('相機模式')
-    await expect(page.locator('#status')).toHaveText(process.env.AETHERHAND_Y4M ? '六角護盾' : /放進鏡頭/)
+  await page.keyboard.press('ArrowUp')
+  await page.locator('[data-tool="draw"]').click()
+  await trace(page, [
+    [220, 270],
+    [720, 270],
+  ])
+  await page.locator('#snapshot').click()
+  const img = page.locator('#body img')
+  await expect(img).toBeVisible()
+  expect(
+    await img.evaluate(async (img: HTMLImageElement) => {
+      await img.decode()
+      const c = document.createElement('canvas').getContext('2d')!
+      c.drawImage(img, -415, -270)
+      return Array.from(c.getImageData(0, 0, 1, 1).data)
+    }),
+  ).toEqual([242, 113, 54, 255])
+  const png = await download(page, '#save')
+  expect(png.toString('ascii', 1, 4)).toBe('PNG')
+  await page.locator('#close').click()
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('#undo')).toBeDisabled()
+  await choose(page, 'ruler')
+  await trace(page, [
+    [200, 250],
+    [400, 250],
+  ])
+  await expect(page.locator('#ink')).toHaveAttribute('aria-label', '距離 200 px')
+  await page.locator('#calibrate').click()
+  await page.locator('#length').fill('10')
+  await page.locator('#scale button').click()
+  await trace(page, [
+    [200, 340],
+    [600, 340],
+  ])
+  await expect(page.locator('#ink')).toHaveAttribute('aria-label', '距離 20.0 cm')
+  await page.locator('#pixel').click()
+  await expect(page.locator('#ink')).toHaveAttribute('aria-label', '距離 400 px')
+})
+
+test('real tracking worker and camera countdown work and assets survive an offline reload', async ({
+  page,
+  context,
+}) => {
+  await page.goto('./')
+  await page.locator('#camera').click()
+  await page.locator('#agree').click()
+  if (process.env.AETHERHAND_Y4M) {
+    // Use an optional moving, upward-pointing hand as the video source.
+    await expect(page.locator('#float')).toBeVisible({ timeout: 30000 })
+    await page.locator('[data-tool="photo"]').click()
+  } else {
+    await expect(page.locator('#live')).toHaveText('請將手放入鏡頭', { timeout: 30000 })
+    await choose(page, 'ruler')
+    await page.locator('#freeze').click()
+    await expect(page.locator('#freeze')).toHaveAttribute('aria-pressed', 'true')
+    const capture = async () => {
+      await page.locator('#snapshot').click()
+      const img = await download(page, '#save')
+      await page.locator('#close').click()
+      return img
+    }
+    const still = await capture()
+    expect((await capture()).equals(still)).toBe(true)
+    await page.locator('#freeze').click()
+    await expect(page.locator('#freeze')).toHaveAttribute('aria-pressed', 'false')
+    expect((await capture()).equals(still)).toBe(false)
+    await choose(page, 'photo')
   }
-  await start()
-  await page.locator('#rec').click()
-  await expect(page.locator('#timer')).toContainText('00:01')
-  await page.locator('#rec').click()
-  const preview = page.locator('video')
-  await expect(preview).toBeVisible()
-  await expect.poll(() => preview.evaluate((v: HTMLVideoElement) => v.videoWidth)).toBeGreaterThan(0)
-  await expect(page.getByRole('link', { name: '儲存影片' })).toHaveAttribute('download', /\.(mp4|webm)$/)
-  await page.locator('#dismiss').click()
-  await page.locator('#exit').click()
+  await expect(page.locator('#title')).toHaveText('相機照片')
+  await expect(page.locator('#body img')).toBeVisible()
+  const png = await download(page, '#save')
+  expect(png.readUInt32BE(16)).toBeGreaterThan(300)
+  expect(png.readUInt32BE(20)).toBeGreaterThan(200)
   await expect
     .poll(() =>
       page.evaluate(
@@ -79,7 +162,24 @@ test('camera session, real worker, local clip and cached model', async ({ page, 
     .toBe(true)
   await context.setOffline(true)
   await page.reload()
-  await start()
-  await page.locator('#exit').click()
-  expect(failures).toEqual([])
+  await expect(page.locator('#live')).toBeHidden()
+  await page.locator('#camera').click()
+  await page.locator('#agree').click()
+  if (process.env.AETHERHAND_Y4M) await expect(page.locator('#float')).toBeVisible()
+  else await expect(page.locator('#live')).toHaveText('請將手放入鏡頭')
+})
+
+test('portrait touch controls stay on screen', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 620 })
+  await page.goto('./')
+  await choose(page, 'draw')
+  for (const selector of ['#menu', '#reset', '#snapshot', '#palette', '#camera', '#undo']) {
+    await expect(page.locator(selector)).toBeInViewport({ ratio: 1 })
+  }
+  await trace(page, [
+    [55, 262],
+    [260, 361],
+  ])
+  await page.locator('#reset').click()
+  await expect(page.locator('#undo')).toBeDisabled()
 })

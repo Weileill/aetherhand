@@ -1,331 +1,229 @@
 import { expect, test } from 'vitest'
-import { GestureEngine, type GestureState } from '../src/gesture'
-import { fitCircle, recognizeRune } from '../src/gesture/stroke'
-import { HandTracker } from '../src/hand'
-import { spells, validateTriggers } from '../src/spell'
+import { GestureEngine, type Finger } from '../src/gesture'
 import type { RawHand } from '../src/types'
 
-const W = 1080,
-  H = 720
-type Shape = 'point' | 'blade' | 'fist' | 'thumbUp' | 'claw' | 'open' | 'chop' | 'pinch'
-
-// An articulated, right-facing camera fixture in palm units. No images
-// or manually assigned classification flags are used in the replay.
-function hand(shape: Shape, x = W / 2, y = H / 2, size = 80): RawHand {
-  const points = [
-    [0, 0, 0],
-    [0.3, -0.2, -0.05],
-    [0.54, -0.4, -0.1],
-    [0.74, -0.61, -0.11],
-    [1, -0.78, -0.12],
-  ]
-  if (shape === 'chop') points[4] = [0.54, -0.91, -0.07]
-  if (shape === 'fist') points[4] = [0.08, -0.98, -0.35]
-  if (shape === 'thumbUp') {
-    points[3] = [0.55, -0.99, -0.15]
-    points[4] = [0.59, -1.62, -0.18]
-  }
-  const count = shape === 'point' ? 1 : shape === 'blade' ? 2 : ['fist', 'thumbUp'].includes(shape) ? 0 : 4
-  for (let i = 0; i < 4; i++) {
-    const a = 0.22 * (1 - i),
-      b = [-0.92, -1, -0.94, -0.81][i]
-    const spread = shape === 'open' || shape === 'pinch' ? (1.5 - i) * 0.16 : 0
-    points.push([a, b, 0])
-    if (shape === 'claw') {
-      points.push([a, b - 0.33, -0.12], [a, b - 0.39, -0.32], [a, b - 0.4, -0.55])
-    } else if (i < count) {
-      points.push([a + spread / 2, b - 0.36, 0], [a + 0.8 * spread, b - 0.6, 0], [a + spread, b - 0.86, 0])
-    } else {
-      points.push([a, b - 0.22, -0.23], [a, b - 0.06, -0.37], [a, b + 0.11, -0.15])
-    }
-  }
-  if (shape === 'pinch') points[4] = [points[8][0] + 0.13, points[8][1], 0]
-  return {
-    image: Float32Array.from(
-      points.flatMap(([u, v, z]) => [(x + u * size) / W, (y + v * size) / H, (z * size) / W]),
-    ),
-    world: Float32Array.from(points.flat(), (n) => n * 0.09),
-    side: 'right',
-    confidence: 0.98,
-  }
+type Input = {
+  x?: number
+  y?: number
+  size?: number
+  fingers?: number
+  gap?: number
+  side?: RawHand['side']
+  mirror?: boolean
+  confidence?: number
 }
 
+// Position the projected index tip at (x, y). Model coordinates remain
+// independent of the display crop, mirror transform and hand size.
 class Replay {
   engine = new GestureEngine()
   time = 0
-  menu = false
+  width = 960
+  height = 720
+
+  hand({
+    x = 420,
+    y = 330,
+    size = 80,
+    fingers = 1,
+    gap,
+    side = 'right',
+    mirror = false,
+    confidence = 0.96,
+  }: Input = {}): RawHand {
+    const joints = [
+      [0, 0, 0],
+      [0.28, -0.23, 0],
+      [0.42, -0.42, -0.12],
+      [0.56, -0.65, -0.18],
+      [0.65, -0.85, -0.2],
+    ]
+    for (let i = 0; i < 4; i++) {
+      const a = (1 - i) * 0.24
+      const b = [-0.96, -1, -0.87, -0.78][i]
+      joints.push([a, b, 0])
+      if (i < fingers) {
+        joints.push([a, b - 0.34, 0], [a, b - 0.57, 0], [a, b - 0.84, 0])
+      } else {
+        joints.push([a, b - 0.18, -0.22], [a, b - 0.03, -0.35], [a, b + 0.1, -0.17])
+      }
+    }
+    if (gap !== undefined) joints[4] = [joints[8][0] + gap, joints[8][1], 0]
+    const image = joints.flatMap(([u, v, z]) => [
+      (x + (u - joints[8][0]) * size * (mirror ? -1 : 1)) / this.width,
+      (y + (v - joints[8][1]) * size) / this.height,
+      (z * size) / this.width,
+    ])
+    return {
+      image: Float32Array.from(image),
+      world: Float32Array.from(joints.flat(), (n) => n * 0.09),
+      confidence,
+      side,
+    }
+  }
+
   step(hands: RawHand[], dt = 33) {
     this.time += dt
-    return this.engine.update(hands, this.time, W, H, this.menu)
+    return this.engine.update(hands, this.time, this.width, this.height)
   }
-  hold(shape: Shape, n: number) {
-    let state!: GestureState
-    for (let i = 0; i < n; i++) state = this.step([hand(shape)])
-    return state
-  }
-  swipe(shape: Shape, dx: number, dy: number) {
-    const states = []
-    for (let i = 0; i <= 7; i++) states.push(this.step([hand(shape, W / 2 + i * dx, H / 2 + i * dy)]))
-    return states.flatMap((s) => s.events)
-  }
-}
 
-test('duplicate triggers are rejected even when the spell names differ', () => {
-  expect(() => validateTriggers({ ...spells, duplicate: spells.shield })).toThrow()
-})
+  frame(input?: Input, dt?: number) {
+    return this.step([this.hand(input)], dt)
+  }
 
-test.each(['point', 'blade', 'fist', 'thumbUp', 'claw', 'open', 'chop', 'pinch'] as const)(
-  'identifies %s from 3D joints independently of image scale',
-  (shape) => {
-    for (const size of [35, 135]) {
-      const state = new Replay().step([hand(shape, 380, 400, size)])
-      expect(state.pose).toBe(shape)
-      expect(state.palmSize).toBeCloseTo(size, 3)
-      expect(state.points).toHaveLength(21)
+  sweep(dx: number, dy: number, options: Input = {}, dt = 33) {
+    const events: Finger['action'][] = []
+    for (let i = 0; i <= 7; i++) {
+      const x = (options.x ?? 420) + dx * i
+      const y = (options.y ?? 330) + dy * i
+      const { action } = this.frame({ ...options, x, y }, dt)
+      if (action) events.push(action)
     }
-  },
-)
-
-test('a tracked hand survives reversed detection order, a side glitch and a short loss', () => {
-  const tracker = new HandTracker()
-  const right = hand('point', 220),
-    other = hand('fist', 800)
-  const first = tracker.update([right], 10, W, H)!
-  const next = tracker.update([other, { ...right, side: 'left' }], 43, W, H)!
-  expect(next.id).toBe(first.id)
-  expect(next.pose).toBe('point')
-  expect(tracker.update([other], 100, W, H)?.predicted).toBe(true)
-  expect(tracker.update([other], 180, W, H)?.id).not.toBe(first.id)
-})
-
-test('a nearby second hand cannot take an active spell during a short occlusion', () => {
-  const replay = new Replay()
-  replay.hold('open', 12)
-  const other = { ...hand('fist', W / 2 + 75), side: 'left' as const }
-  replay.step([other, hand('open')])
-  const hidden = replay.step([other])
-  expect(hidden.pose).toBe('open')
-  expect(hidden.active).toBe('shield')
-  const back = replay.step([hand('open'), other])
-  expect(back.pose).toBe('open')
-  expect(back.active).toBe('shield')
-})
-
-test('a low inference rate can still arm a gesture without extrapolating stale points', () => {
-  const replay = new Replay()
-  replay.step([hand('open')], 150)
-  replay.step([hand('open')], 150)
-  expect(replay.step([hand('open')], 150).active).toBe('shield')
-  expect(replay.step([], 150).points).toHaveLength(0)
-})
-
-test('only a rapid burst starts lightning, which stays active instead of opening a shield', () => {
-  const replay = new Replay()
-  replay.hold('fist', 6)
-  expect(replay.hold('open', 1).active).toBe('lightning')
-  expect(replay.hold('open', 20).active).toBe('lightning')
-  replay.engine.reset()
-  replay.hold('fist', 6)
-  replay.hold('claw', 7)
-  expect(replay.hold('open', 1).active).toBeNull()
-  expect(replay.hold('open', 10).active).toBe('shield')
-})
-
-test('back of the hand, off-camera, uncertain, moving and malformed hands cannot arm a shield', () => {
-  const invalid = hand('open')
-  invalid.image[31] = NaN
-  const replay = new Replay()
-  for (let i = 0; i < 60; i++) {
-    expect(replay.step([{ ...hand('open'), side: 'left' }]).active).toBeNull()
+    return events
   }
-  for (let i = 0; i < 60; i++) {
-    expect(
-      replay
-        .step([{ ...hand('open'), confidence: 0.3 }, hand('open', -80), invalid])
-        .events.filter((event) => event.type !== 'clear'),
-    ).toHaveLength(0)
-  }
-  for (let i = 0; i < 60; i++) {
-    const state = replay.step([hand('open', 520 + Math.sin(i / 4) * 125)])
-    expect(state.active).toBeNull()
-    expect(state.events).toHaveLength(0)
-  }
-})
-
-test('a single lateral cut uses screen geometry, rejects slow and finger-first swipes', () => {
-  const replay = new Replay()
-  expect(replay.swipe('chop', 3, 0)).toHaveLength(0)
-  expect(replay.swipe('chop', 0, 23)).toHaveLength(0)
-  replay.engine.reset()
-  const events = replay.swipe('chop', 34, -10)
-  expect(events).toHaveLength(1)
-  const [cut] = events
-  expect(cut.type).toBe('cut')
-  if (cut.type === 'cut') {
-    expect(cut.to.x).toBeGreaterThan(cut.from.x)
-    expect(cut.to.y).toBeLessThan(cut.from.y)
-  }
-})
-
-test('a shield can turn directly into a cut without losing the first swipe', () => {
-  const replay = new Replay()
-  expect(replay.hold('open', 14).active).toBe('shield')
-  expect(replay.swipe('chop', -32, 8).map((event) => event.type)).toEqual(['cut'])
-})
-
-test('a moving blade does not open the menu without first pausing', () => {
-  const replay = new Replay()
-  expect(replay.swipe('blade', 0, 24)).toHaveLength(0)
-})
-
-test('the air menu requires a held blade, takes one pinch and suppresses other spells', () => {
-  const replay = new Replay()
-  replay.hold('blade', 7)
-  expect(replay.swipe('blade', 0, 25)).toEqual([{ type: 'menu' }])
-  replay.menu = true
-  const events = Array.from({ length: 16 }, () => replay.step([hand('pinch')])).flatMap((s) => s.events)
-  expect(events).toEqual([{ type: 'confirm' }])
-  expect(replay.hold('claw', 18).active).toBeNull()
-  expect(replay.swipe('chop', 31, 0)).toEqual([{ type: 'close' }])
-})
-
-test('orb charge can end with a crush or a growing open palm', () => {
-  const replay = new Replay()
-  expect(replay.hold('claw', 8).active).toBeNull()
-  expect(replay.hold('claw', 6).active).toBe('orb')
-  expect(replay.hold('claw', 52).power).toBe(1)
-  expect(replay.hold('fist', 1).events[0]).toMatchObject({
-    type: 'release',
-    spell: 'orb',
-    mode: 'crush',
-    power: 1,
-  })
-  expect(replay.hold('open', 1).active).toBeNull()
-  replay.engine.reset()
-  replay.hold('claw', 16)
-  const release = replay.step([hand('open', 540, 360, 112)])
-  expect(release.events[0]).toMatchObject({ type: 'release', spell: 'orb', mode: 'push' })
-})
-
-test('a short occlusion retains a spell, removing hands ends it then clears once', () => {
-  const replay = new Replay()
-  replay.hold('open', 13)
-  expect(replay.step([], 110).active).toBe('shield')
-  expect(replay.step([], 40).active).toBeNull()
-  expect(replay.step([], 1350).events).toEqual([{ type: 'clear' }])
-  expect(replay.step([], 1500).events).toHaveLength(0)
-})
-
-test('thumb up must stay still and must be lowered before another recording', () => {
-  const replay = new Replay()
-  const events = Array.from({ length: 130 }, () => replay.step([hand('thumbUp')])).flatMap((s) => s.events)
-  expect(events).toEqual([{ type: 'record' }])
-  replay.hold('fist', 11)
-  replay.hold('thumbUp', 31)
-  expect(replay.hold('thumbUp', 1).events).toEqual([{ type: 'record' }])
-})
-
-function path(vertices: number[][]) {
-  return vertices.slice(1).flatMap(([x, y], edge) =>
-    Array.from({ length: 8 }, (_, i) => ({
-      x: vertices[edge][0] + ((x - vertices[edge][0]) * (i + 1)) / 8,
-      y: vertices[edge][1] + ((y - vertices[edge][1]) * (i + 1)) / 8,
-    })),
-  )
 }
 
-test('runes tolerate direction and mirroring but reject unrelated strokes and tiny loops', () => {
-  const bolt = path([
-    [40, -100],
-    [-55, 0],
-    [55, 0],
-    [-40, 100],
-  ])
-  const star = path([
-    [0, -100],
-    [60, 82],
-    [-95, -31],
-    [95, -31],
-    [-60, 82],
-    [0, -100],
-  ])
-  expect(recognizeRune(star, 120)).toBe('star')
-  expect(recognizeRune([{ x: -68, y: 23 }, { x: -43, y: -53 }, ...star], 120)).toBe('star')
-  expect(
-    recognizeRune(
-      bolt.reverse().map(({ x, y }) => ({ x: -x, y })),
-      120,
-    ),
-  ).toBe('bolt')
-  expect(
-    recognizeRune(
-      path([
-        [80, 0],
-        [-56, -76],
-        [-56, 76],
-        [80, 0],
-      ]),
-      120,
-    ),
-  ).toBe('triangle')
-  const loop = Array.from({ length: 33 }, (_, i) => ({
-    x: 90 * Math.cos((i * Math.PI) / 16),
-    y: 90 * Math.sin((i * Math.PI) / 16),
-  }))
-  expect(recognizeRune(loop, 100)).toBeNull()
-  expect(
-    recognizeRune(
-      path([
-        [10, 20],
-        [60, 80],
-        [60, 20],
-      ]),
-      100,
-    ),
-  ).toBeNull()
-  expect(
-    fitCircle(
-      path([
-        [0, 0],
-        [10, 10],
-        [0, 10],
-        [0, 0],
-      ]),
-      80,
-    ),
-  ).toBeNull()
+test('pointer uses the index tip in CSS coordinates, including portrait crops and mirrored images', () => {
+  const r = new Replay()
+  r.width = 390
+  r.height = 844
+  const finger = r.frame({ x: 74, y: 762, size: 120, mirror: true })
+  expect(finger.point?.x).toBeCloseTo(74, 3)
+  expect(finger.point?.y).toBeCloseTo(762, 3)
+  expect(finger.pointing).toBe(true)
+  expect(finger.action).toBeNull()
 })
 
-test('draw a circle, add a triangle then a bolt, then push to release all three layers', () => {
-  const replay = new Replay()
-  function draw(x: number, y: number) {
-    return replay.step([hand('point', 540 + x, 430 + y)])
+test('the cursor damps jitter without replacing a bent index with the palm or thumb', () => {
+  const r = new Replay()
+  r.frame()
+  const jitter = r.frame({ x: 423 }).point!
+  expect(jitter.x).toBeGreaterThan(420)
+  expect(jitter.x).toBeLessThan(422)
+  const drag = r.frame({ x: 505, gap: 0.15 }).point!
+  expect(drag.x).toBeGreaterThan(498)
+  expect(drag.y).toBeCloseTo(330, 3)
+  r.engine.reset()
+  const bent = r.frame({ fingers: 0, x: 270 })
+  expect(bent.pointing).toBe(false)
+  expect(bent.point?.x).toBeCloseTo(270, 3)
+})
+
+test.each([35, 85, 175])('pinch hysteresis emits exactly one press and release at palm size %i', (size) => {
+  const r = new Replay()
+  const states = [0.65, 0.31, 0.2, 0.28, 0.14, 0.38, 0.43, 0.33, 0.9].map((gap) => r.frame({ gap, size }))
+  expect(states.map((s) => s.action).filter(Boolean)).toEqual(['down', 'up'])
+  expect(states.map((s) => s.pinched)).toEqual([false, false, true, true, true, true, false, false, false])
+  expect(states[2].pointing).toBe(false)
+})
+
+test('a thumb and index overlapping in projection remain separate at different depths', () => {
+  const r = new Replay()
+  const hand = r.hand({ gap: 0.01 })
+  hand.world[14] = -0.046
+  expect(r.step([hand]).pinched).toBe(false)
+})
+
+test('a short dropout freezes the drag without manufacturing points or releases', () => {
+  const r = new Replay()
+  r.frame({ gap: 0.15 })
+  const drag = r.frame({ x: 452, gap: 0.18 })
+  const stale = r.step([], 70)
+  expect(stale).toMatchObject({ point: drag.point, pinched: true, action: null })
+  expect(r.frame({ gap: 0.32 }).pinched).toBe(true)
+  expect(r.frame().action).toBe('up')
+})
+
+test('tracking loss cancels once, never throws, and does not grab again until opened', () => {
+  const r = new Replay()
+  expect(r.frame({ gap: 0.1 }).action).toBe('down')
+  expect(r.step([], 121)).toEqual({ point: null, pinched: false, pointing: false, action: 'cancel' })
+  expect(r.step([]).action).toBeNull()
+  expect(r.frame({ gap: 0.12 })).toMatchObject({ pinched: false, action: null })
+  expect(r.frame().action).toBeNull()
+  expect(r.frame({ gap: 0.18 }).action).toBe('down')
+  r.engine.reset()
+  expect(r.step([]).action).toBeNull()
+})
+
+test('invalid and low-confidence hands cannot press or release', () => {
+  const r = new Replay()
+  const invalid = r.hand({ gap: 0.1 })
+  invalid.image[24] = NaN
+  const malformed = r.hand({ gap: 0.1 })
+  malformed.world.fill(0)
+  expect(r.step([invalid, malformed, r.hand({ gap: 0.1, confidence: 0.49 })]).point).toBeNull()
+  r.frame({ gap: 0.1 })
+  expect(r.frame({ confidence: 0.4 }, 70).pinched).toBe(true)
+  expect(r.frame({ confidence: 0.4 }, 70).action).toBe('cancel')
+})
+
+test('detection order and temporary side labels never transfer a grab to a nearby hand', () => {
+  const r = new Replay()
+  const primary = r.hand({ gap: 0.1 })
+  const other = r.hand({ x: 500, side: 'left' })
+  r.step([primary])
+  for (let i = 0; i < 8; i++) r.step([other, primary])
+  const flipped = r.step([{ ...primary, side: 'left' }, other])
+  expect(flipped.pinched).toBe(true)
+  expect(flipped.point?.x).toBeCloseTo(420, 2)
+  expect(r.step([other]).action).toBeNull()
+  expect(r.step([other], 100).action).toBe('cancel')
+  expect(r.step([other]).point?.x).toBeCloseTo(500, 2)
+})
+
+test('a pause in delivery cancels an old drag, but slow continuous samples stay connected', () => {
+  const r = new Replay()
+  r.frame({ gap: 0.16 })
+  expect(r.frame({ gap: 0.3 }, 150).pinched).toBe(true)
+  expect(r.frame({}, 350).action).toBe('cancel')
+})
+
+test('a short upward index stroke opens the menu without a preparatory hold', () => {
+  const r = new Replay()
+  expect(r.sweep(4, -14)).toEqual(['menu'])
+  r.engine.reset()
+  r.width = 390
+  r.height = 844
+  expect(r.sweep(-2, -15, { x: 230, size: 45, mirror: true }, 60)).toEqual(['menu'])
+})
+
+test('one continuous upward stroke fires once, then a new stroke can open the menu again', () => {
+  const r = new Replay()
+  const events = Array.from({ length: 33 }, (_, i) => r.frame({ y: 600 - i * 15, size: 48 }).action)
+  expect(events.filter(Boolean)).toEqual(['menu'])
+  for (let i = 0; i < 14; i++) r.frame({ y: 120 + 15 * i, size: 48 })
+  expect(r.sweep(0, -16, { size: 48 })).toEqual(['menu'])
+})
+
+test.each([0, 2, 4])('upward movement with %i extended fingers is not an index swipe', (fingers) => {
+  expect(new Replay().sweep(0, -18, { fingers })).toEqual([])
+})
+
+test('horizontal, downward, strongly diagonal and slow movement cannot open a menu', () => {
+  for (const [dx, dy] of [
+    [25, 0],
+    [0, 20],
+    [15, -14],
+    [0, -3],
+  ]) {
+    expect(new Replay().sweep(dx, dy)).toEqual([])
   }
-  for (let i = 0; i <= 36; i++) draw(112 * Math.cos((i * Math.PI) / 18), 112 * Math.sin((i * Math.PI) / 18))
-  let state = draw(112, 0)
-  expect(state.active).toBe('sigil')
-  expect(state.radius).toBeGreaterThan(100)
-  expect(state.layers).toBe(1)
-  for (let i = 0; i < 8; i++) draw(0, -65)
-  for (const { x, y } of path([
-    [0, -65],
-    [65, 52],
-    [-65, 52],
-    [0, -65],
-  ]))
-    draw(x, y)
-  for (let i = 0; i < 10; i++) state = draw(0, -65)
-  expect(state.layers).toBe(2)
-  for (const { x, y } of path([
-    [34, -72],
-    [-42, 0],
-    [42, 0],
-    [-34, 72],
-  ]))
-    draw(x, y)
-  for (let i = 0; i < 10; i++) state = draw(-34, 72)
-  expect(state.layers).toBe(3)
-  expect(state.power).toBe(1)
-  const release = replay.step([hand('open', 506, 502, 124)])
-  expect(release.events[0]).toMatchObject({ type: 'release', spell: 'sigil', mode: 'push', layers: 3 })
+})
+
+test('a single tracking jump or gap cannot be confused with an upward stroke', () => {
+  const r = new Replay()
+  r.frame({ y: 440 })
+  expect(r.sweep(0, 0, { y: 340 })).toEqual([])
+  r.frame({ y: 310 })
+  r.step([])
+  expect(r.sweep(0, 0, { y: 240 })).toEqual([])
+})
+
+test('dragging and the upward flick of a release cannot open the menu', () => {
+  const r = new Replay()
+  expect(r.sweep(0, -12, { y: 540, gap: 0.13 })).toEqual(['down'])
+  expect(r.sweep(0, -24, { y: 456 })).toEqual(['up'])
+  for (let i = 0; i < 12; i++) r.frame({ y: 288 })
+  expect(r.sweep(0, -17, { y: 288 })).toEqual(['menu'])
 })
