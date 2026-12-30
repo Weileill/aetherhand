@@ -46,11 +46,20 @@ export class Feedback {
     src.connect(filter).connect(gain).connect(c.destination)
     src.start()
   }
-  throw() {
-    this.noise(3000, 220, 0.32, 0.38)
+  fill() {
+    this.noise(320, 1600, 0.1, 0.42)
+    this.pulse(335, 740, 0.028, 0.095)
+  }
+  throw(kind: string) {
+    if (kind === 'water') this.noise(420, 3600, 0.21, 0.38)
+    else this.noise(3000, 220, 0.32, 0.38)
   }
   hit(kind: string) {
-    if (kind === 'ice') {
+    if (kind === 'water') {
+      this.noise(1150, 180, 0.43, 0.27)
+      this.noise(4600, 2000, 0.21, 0.65)
+      this.pulse(180, 480, 0.045, 0.13)
+    } else if (kind === 'ice') {
       this.noise(5500, 980, 0.3, 0.4)
       this.pulse(2170, 1820, 0.045, 0.28)
       this.pulse(3590, 3210, 0.022, 0.23)

@@ -20,6 +20,7 @@ class Replay {
   time = 0
   width = 960
   height = 720
+  mode: 'throw' | 'tool' = 'tool'
 
   hand({
     x = 420,
@@ -64,7 +65,7 @@ class Replay {
 
   step(hands: RawHand[], dt = 33) {
     this.time += dt
-    return this.engine.update(hands, this.time, this.width, this.height)
+    return this.engine.update(hands, this.time, this.width, this.height, this.mode)
   }
 
   frame(input?: Input, dt?: number) {
@@ -122,6 +123,21 @@ test('a thumb and index overlapping in projection remain separate at different d
   const hand = r.hand({ gap: 0.01 })
   hand.world[14] = -0.046
   expect(r.step([hand]).pinched).toBe(false)
+})
+
+test('the grip follows the thumb/index midpoint while the cursor stays on the index', () => {
+  for (const mirror of [false, true]) {
+    const r = new Replay()
+    const finger = r.frame({ x: 410, y: 360, gap: 0.2, size: 100, mirror })
+    expect(finger.action).toBe('down')
+    expect(finger.point?.x).toBeCloseTo(410, 3)
+    expect(finger.grip?.x).toBeCloseTo(mirror ? 400 : 420, 3)
+    expect(finger.grip?.y).toBeCloseTo(360, 3)
+    expect(r.step([], 65).grip).toEqual(finger.grip)
+    const release = r.frame({ gap: 0.8 })
+    expect(release.action).toBe('up')
+    expect(release.grip).toBeDefined()
+  }
 })
 
 test('a short dropout freezes the drag without manufacturing points or releases', () => {
@@ -226,4 +242,93 @@ test('dragging and the upward flick of a release cannot open the menu', () => {
   expect(r.sweep(0, -24, { y: 456 })).toEqual(['up'])
   for (let i = 0; i < 12; i++) r.frame({ y: 288 })
   expect(r.sweep(0, -17, { y: 288 })).toEqual(['menu'])
+})
+
+test('a relaxed grip must persist and visibly open before releasing', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  const gaps = [0.9, 0.45, 0.82, 0.53, 0.51, 0.5, 0.48, 0.38, 0.59, 0.61, 0.74]
+  const frames = gaps.map((gap) => r.frame({ gap }))
+  expect(frames.map((f) => f.action).filter(Boolean)).toEqual(['down', 'up'])
+  expect(frames[5].pinched).toBe(false)
+  expect(frames[6].pinched).toBe(true)
+  expect(frames[9].pinched).toBe(true)
+  expect(frames[10].pinched).toBe(false)
+})
+
+test('tools accept a deliberate squeeze but not an incidental stationary gap', () => {
+  const r = new Replay()
+  for (let i = 0; i < 12; i++) expect(r.frame({ gap: 0.46 }).action).toBeNull()
+  const frames = [0.92, 0.73, 0.55, 0.52, 0.49, 0.47, 0.77].map((gap) => r.frame({ gap }))
+  expect(frames.map((f) => f.action).filter(Boolean)).toEqual(['down', 'up'])
+})
+
+test('a folded fist, open hand, or thumb far behind the index cannot start a relaxed grip', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  for (const fingers of [0, 4]) {
+    for (let i = 0; i < 12; i++) expect(r.frame({ fingers, gap: 0.43 }).pinched).toBe(false)
+  }
+  for (let i = 0; i < 12; i++) {
+    const hand = r.hand({ gap: 0.06 })
+    hand.world[14] = -0.043
+    expect(r.step([hand]).pinched).toBe(false)
+  }
+})
+
+test('a grip at the display edge survives brief occlusion and cancels safely after a longer loss', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  const hand = r.hand({ x: 950, y: 635, size: 135, gap: 0.15 })
+  const grab = r.step([hand])
+  expect(grab.action).toBe('down')
+  expect(r.step([], 135)).toMatchObject({ pinched: true, action: null, grip: grab.grip })
+  expect(r.step([hand], 30).action).toBeNull()
+  expect(r.step([], 210).action).toBe('cancel')
+  for (let i = 0; i < 8; i++) expect(r.frame({ gap: 0.48 }).action).toBeNull()
+  const recovered = Array.from({ length: 10 }, () => r.frame({ gap: 0.48 }).action).filter(Boolean)
+  expect(recovered).toEqual(['down'])
+  expect(r.frame({ gap: 0.85 }).action).toBe('up')
+})
+
+test('a tracked wrist keeps the grab alive as the tip crosses a cover crop', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  r.width = 1280
+  r.height = 800
+  for (let i = 0; i < 20; i++) {
+    const f = r.frame({ y: 60 - 15 * i, size: 240, gap: 0.12 })
+    expect(f.pinched).toBe(true)
+  }
+  expect(r.frame({ y: -230, size: 240, gap: 0.8 }).action).toBe('up')
+})
+
+test('lifting a closed grip moves it without throwing or triggering a menu', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  expect(r.sweep(0, -25, { gap: 0.15 })).toEqual(['down'])
+})
+
+test.each([33, 66, 100])('a quick wrist lift and thumb roll release once at %i ms per frame', (dt) => {
+  const r = new Replay()
+  r.mode = 'throw'
+  function hold(y: number, span: number) {
+    const hand = r.hand({ y, size: 100 })
+    // A pinching thumb below the index catches up and passes it in projection.
+    hand.image[12] = hand.image[24] + 0.01
+    hand.image[13] = hand.image[25] + (span * 100) / r.height
+    hand.world[12] = hand.world[24] + 0.009
+    hand.world[13] = hand.world[25] + span * 0.09
+    hand.world[14] = 0
+    return r.step([hand], dt)
+  }
+  const events: Finger['action'][] = []
+  for (let i = 0; i < 6; i++) events.push(hold(405, 0.4).action)
+  for (let t = dt; t <= 300; t += dt) {
+    events.push(hold(405 - t * 0.31, 0.4 - t * 0.0018).action)
+  }
+  for (let i = 0; i < 4; i++) events.push(hold(300, -0.12).action)
+  expect(events.filter(Boolean)).toEqual(['down', 'up'])
+  expect(r.frame({ y: 300, gap: 0.95 }, 260).action).toBeNull()
+  expect(r.frame({ y: 300, gap: 0.17 }).action).toBe('down')
 })

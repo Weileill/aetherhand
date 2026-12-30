@@ -1,5 +1,7 @@
 * text=auto eol=lf
 *.task binary
+*.onnx binary
+*.tflite binary
 *.woff2 binary
 *.png binary
 *.webp binary

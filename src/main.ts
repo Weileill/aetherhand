@@ -2,6 +2,7 @@ import './ui/style.css'
 import type { CameraFrame, Point, Tool } from './types'
 import type { Kind } from './models/projectiles'
 import { GestureEngine } from './gesture'
+import { WaterGesture } from './gesture/water'
 import { Tracker } from './tracking'
 import { Throws } from './game/throws'
 import { Feedback } from './game/sound'
@@ -20,6 +21,7 @@ const canvas = $<HTMLCanvasElement>('stage')
 const sample = $<HTMLImageElement>('sample')
 const board = new Board(pad)
 const gestures = new GestureEngine()
+const water = new WaterGesture()
 const sound = new Feedback()
 const menu = $('float')
 const cursor = $('hand')
@@ -81,19 +83,27 @@ function updateActions() {
 }
 function hint() {
   const text =
-    mode === 'throw'
-      ? field.held
-        ? '對準目標，鬆開投出'
-        : tracker
-          ? '捏合成形，搓動放大'
-          : '長按成形，放開投出'
-      : mode === 'make'
-        ? '畫出封閉輪廓，鬆手成形'
-        : mode === 'draw'
-          ? tracker
-            ? '捏合畫線，鬆手收筆'
-            : '按住拖曳畫線'
-          : '連接兩點，量出距離'
+    mode === 'throw' && field.kind === 'water'
+      ? tracker
+        ? field.held
+          ? '向前甩腕，潑出掌中的水'
+          : '掌心朝上，微彎手指撈水'
+        : field.held
+          ? '往目標甩動後放開'
+          : '長按盛水，拖曳放開潑出'
+      : mode === 'throw'
+        ? field.held
+          ? '對準目標，鬆開投出'
+          : tracker
+            ? '捏合成形，搓動放大'
+            : '長按成形，放開投出'
+        : mode === 'make'
+          ? '畫出封閉輪廓，鬆手成形'
+          : mode === 'draw'
+            ? tracker
+              ? '捏合畫線，鬆手收筆'
+              : '按住拖曳畫線'
+            : '連接兩點，量出距離'
   if ($('hint').textContent !== text) $('hint').textContent = text
 }
 function show(tool: Tool) {
@@ -159,7 +169,7 @@ function command(key: Command) {
     countdown(true)
   } else if (key === 'snap') {
     preview(stage.capture(pad, field.held), false)
-  } else if (key === 'ice' || key === 'swirl' || key === 'ink' || key === 'custom') {
+  } else if (key === 'ice' || key === 'swirl' || key === 'ink' || key === 'custom' || key === 'water') {
     field.equip(key)
     show('throw')
   } else show(key)
@@ -174,7 +184,8 @@ function reset() {
 
 function grab(p: Point, time: number, palm: number) {
   field.begin({ ...p, time, palm, outward: palm ? outward : undefined })
-  sound.click()
+  if (field.kind === 'water') sound.fill()
+  else sound.click()
   hint()
 }
 function begin(source: number | 'hand', p: Point, time: number, palm = 0) {
@@ -229,7 +240,7 @@ function end(source: number | 'hand', p: Point, time: number) {
     return
   }
   if (mode === 'throw') {
-    if (field.release(time)) sound.throw()
+    if (field.release(time)) sound.throw(field.kind)
     hint()
   } else {
     const outline = board.end(p)
@@ -248,6 +259,7 @@ function end(source: number | 'hand', p: Point, time: number) {
   updateActions()
 }
 function cancel() {
+  water.reset()
   if (!pointer) return
   clearTimeout(pointer.timer)
   if (!pointer.swipe) {
@@ -300,12 +312,13 @@ function fingerFrame(incoming: CameraFrame) {
   ) {
     cancel()
     field.clear()
+    field.stopTracking()
     board.clearMeasurement()
     gestures.reset()
   }
   frame = incoming
   const hands = stage.frame(incoming, frozen && !still)
-  field.observe(incoming.source, incoming.timeMs)
+  field.observe(incoming, mode === 'throw' && !dialog.open && !!menu.hidden)
   if (dialog.open || shotTimer !== undefined) {
     if (pointer?.source === 'hand') cancel()
     cursor.hidden = true
@@ -313,13 +326,42 @@ function fingerFrame(incoming: CameraFrame) {
     return
   }
   const t = incoming.timeMs
-  const f = gestures.update(hands, t, innerWidth, innerHeight)
+  const throwing = mode === 'throw' && menu.hidden
+  const scooping = throwing && field.kind === 'water'
+  const f = gestures.update(hands, t, innerWidth, innerHeight, throwing && !scooping ? 'throw' : 'tool')
   const p = f.point
-  cursor.hidden = !p || (f.pinched && mode === 'throw' && menu.hidden)
+  cursor.hidden = !p || (throwing && (scooping ? !f.pointing || field.held : f.pinched))
   document.body.classList.toggle('tracking', !!p)
   cameraStatus.classList.toggle('found', !!p)
-  const status = p ? (f.pinched ? '已捏合' : '追蹤中') : '等待手勢'
+  const status = p
+    ? scooping
+      ? field.held
+        ? '已盛水'
+        : '追蹤中'
+      : f.pinched
+        ? '已捏合'
+        : '追蹤中'
+    : '等待手勢'
   if (cameraStatus.textContent !== status) cameraStatus.textContent = status
+  if (scooping && (!pointer || pointer.source === 'hand')) {
+    if (f.action === 'menu') {
+      openMenu()
+      return
+    }
+    const scoop = water.update(hands[0], t, innerWidth, innerHeight, f.pointing)
+    if (scoop?.action === 'cancel') cancel()
+    else if (scoop) {
+      setHover(null)
+      if (scoop.action === 'fill') begin('hand', scoop.point, t, scoop.palm)
+      else {
+        move('hand', scoop.point, t, scoop.palm)
+        if (scoop.action === 'splash') end('hand', scoop.point, t)
+      }
+    }
+    if (p) cursor.style.transform = 'translate3d(' + p.x + 'px,' + p.y + 'px,0)'
+    previous = undefined
+    return
+  }
   if (!p || f.action === 'cancel') {
     if (pointer?.source === 'hand') cancel()
     previous = undefined
@@ -334,10 +376,12 @@ function fingerFrame(incoming: CameraFrame) {
     previous = p
     return
   }
+  if (f.stale) return
+  const gripPoint = throwing && f.grip ? f.grip : p
   if (f.pinched && hands[0]) {
     const joint = hands[0].image
-    const dx = p.x - (joint[0] + joint[15]) * 0.5 * innerWidth
-    const dy = p.y - (joint[1] + joint[16]) * 0.5 * innerHeight
+    const dx = gripPoint.x - (joint[0] + joint[15]) * 0.5 * innerWidth
+    const dy = gripPoint.y - (joint[1] + joint[16]) * 0.5 * innerHeight
     const length = Math.hypot(dx, dy)
     if (length > 10) {
       const base = f.action === 'down' ? undefined : outward
@@ -369,10 +413,11 @@ function fingerFrame(incoming: CameraFrame) {
       previous = p
       return
     }
-    begin('hand', mode === 'throw' ? p : (previous ?? p), t, f.palm)
+    begin('hand', mode === 'throw' ? gripPoint : (previous ?? p), t, f.palm)
   } else if (f.action === 'up') {
+    if (throwing) move('hand', gripPoint, t, f.palm)
     end('hand', previous ?? p, t)
-  } else move('hand', p, t, f.palm)
+  } else if (hands[0]) move('hand', gripPoint, t, f.palm)
   previous = p
 }
 
@@ -400,6 +445,7 @@ function stop() {
   document.body.classList.remove('tracking')
   gestures.reset()
   field.clear()
+  field.stopTracking()
   cursor.hidden = reticle.hidden = true
   $('message').hidden = true
   screen = 'home'
@@ -660,6 +706,7 @@ function render(t: number) {
   if (active !== field.active) updateActions()
   reticle.hidden = !mark
   if (mark) {
+    if (reticle.dataset.surface !== field.surface) reticle.dataset.surface = field.surface
     reticle.style.transform =
       'translate3d(' + mark.x + 'px,' + mark.y + 'px,0) scale(' + (1 + field.strength * 0.32) + ')'
   }

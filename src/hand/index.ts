@@ -23,7 +23,8 @@ class TipFilter {
       const a = alpha(dt, 3)
       this.vx += a * ((tip.x - this.raw.x) / (dt * size) - this.vx)
       this.vy += a * ((tip.y - this.raw.y) / (dt * size) - this.vy)
-      const k = alpha(dt, 2.7 + 4.5 * Math.hypot(this.vx, this.vy))
+      const speed = Math.hypot(this.vx, this.vy)
+      const k = alpha(dt, 1.65 + 4.8 * speed)
       this.point = {
         x: this.point.x + k * (tip.x - this.point.x),
         y: this.point.y + k * (tip.y - this.point.y),
@@ -37,17 +38,22 @@ class TipFilter {
 interface Candidate {
   wrist: Point
   tip: Point
+  grip: Point
   size: number
   side: RawHand['side']
   confidence: number
   pointing: boolean
+  opposed: boolean
   gap: number
+  span: number
+  thumbOffset: number
+  upright: boolean
 }
 
 function candidate(hand: RawHand, width: number, height: number): Candidate | null {
   const { image: p, world, side, confidence } = hand
   if (
-    !(confidence >= 0.58 && confidence <= 1) ||
+    !(confidence >= 0.5 && confidence <= 1) ||
     p.length !== 63 ||
     world.length !== 63 ||
     !p.every(Number.isFinite) ||
@@ -57,18 +63,31 @@ function candidate(hand: RawHand, width: number, height: number): Candidate | nu
 
   const wrist = { x: p[0] * width, y: p[1] * height }
   const tip = { x: p[24] * width, y: p[25] * height }
+  const thumb = { x: p[12] * width, y: p[13] * height }
+  const grip = { x: (thumb.x + tip.x) * 0.5, y: (thumb.y + tip.y) * 0.5 }
   const size = Math.hypot(wrist.x - p[27] * width, wrist.y - p[28] * height)
-  // The wrist may be outside a portrait crop while the tip is still usable.
-  if (size < 8 || p[24] < -0.1 || p[24] > 1.1 || p[25] < -0.1 || p[25] > 1.1) return null
+  // A cover crop can hide the wrist at rest and then the fingertip at
+  // release. Keep tracking while the gripping hand intersects the viewport.
+  if (
+    size < 8 ||
+    Math.max(p[0], p[12], p[15], p[24]) < -0.1 ||
+    Math.min(p[0], p[12], p[15], p[24]) > 1.1 ||
+    Math.max(p[1], p[13], p[16], p[25]) < -0.1 ||
+    Math.min(p[1], p[13], p[16], p[25]) > 1.1
+  )
+    return null
   const pose = measure(world)
-  return pose && { wrist, tip, size, side, confidence, ...pose }
+  const span = distance(tip, thumb) / size
+  const thumbOffset = (thumb.y - tip.y) / size
+  const upright = p[16] * height - tip.y > 0.35 * size
+  return pose && { wrist, tip, grip, size, side, confidence, span, thumbOffset, upright, ...pose }
 }
 
 function distance(a: Point, b: Point) {
   return Math.hypot(a.x - b.x, a.y - b.y)
 }
 
-interface Track extends Candidate {
+export interface Track extends Candidate {
   id: number
   time: number
 }
@@ -77,6 +96,7 @@ interface Track extends Candidate {
 // or a frame's handedness label flips. Only the primary hand controls input.
 export class HandTracker {
   private filter = new TipFilter()
+  private midpoint = new TipFilter()
   private primary: Track | null = null
   private secondary?: { wrist: Point; side: RawHand['side']; time: number }
   private velocity = { x: 0, y: 0 }
@@ -90,10 +110,10 @@ export class HandTracker {
     this.velocity = { x: 0, y: 0 }
   }
 
-  update(hands: RawHand[], time: number, width: number, height: number): Track | null {
+  update(hands: RawHand[], time: number, width: number, height: number, graceMs = GRACE_MS): Track | null {
     const elapsed = this.primary ? time - this.primary.time : 0
     // Distinguish an actual missing sample from a slow but continuous stream.
-    if (elapsed < 0 || elapsed > (this.lost ? GRACE_MS : 250)) this.reset()
+    if (elapsed < 0 || elapsed > (this.lost ? graceMs : 250)) this.reset()
     const prior = this.primary
     const dt = prior ? elapsed / 1000 : 0
     const expected = prior && {
@@ -106,13 +126,17 @@ export class HandTracker {
     for (const raw of hands) {
       const hand = candidate(raw, width, height)
       if (!hand) continue
+      // MediaPipe's category score quantifies handedness. A side-on hand
+      // may swap labels even when its wrist and fingertips remain stable.
+      if (hand.confidence < 0.58 && (!prior || distance(hand.wrist, prior.wrist) > prior.size * 0.48))
+        continue
       let cost = -hand.confidence - hand.size / Math.min(width, height)
       if (prior && expected) {
         const gap = distance(hand.wrist, expected) / prior.size
         if (gap > 1.25 + dt * 17) continue
         cost = gap + (prior.side === hand.side ? 0 : 0.23) + 0.25 * Math.abs(hand.size / prior.size - 1)
         const other = this.secondary
-        if (other && time - other.time <= GRACE_MS && other.side === hand.side) {
+        if (other && time - other.time <= graceMs && other.side === hand.side) {
           const alternative = distance(hand.wrist, other.wrist) / prior.size
           if (alternative + 0.25 < cost) {
             spare = hand
@@ -130,7 +154,7 @@ export class HandTracker {
     if (spare) this.secondary = { wrist: spare.wrist, side: spare.side, time }
     if (!selected) {
       this.lost = true
-      if (elapsed > GRACE_MS) this.reset()
+      if (elapsed > graceMs) this.reset()
       // Never extrapolate the cursor. Invented positions leave stray ink and
       // add velocity to grabbed objects when a hand exits the frame.
       return this.primary
@@ -141,7 +165,8 @@ export class HandTracker {
       this.velocity.y = (selected.wrist.y - prior.wrist.y) / dt
     }
     const tip = this.filter.sample(selected.tip, dt, selected.size)
-    this.primary = { ...selected, tip, time, id: prior?.id ?? ++this.id }
+    const grip = this.midpoint.sample(selected.grip, dt, selected.size)
+    this.primary = { ...selected, tip, grip, time, id: prior?.id ?? ++this.id }
     return this.primary
   }
 }

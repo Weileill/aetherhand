@@ -33,11 +33,14 @@ export function grip(p: Sample, v: View, power: number) {
   const palm = clamp(p.palm || unit * 0.16, 0.075 * unit, 0.38 * unit)
   const depth = clamp((0.09 * v.focal) / palm, 0.18, 1.35)
   const px = clamp(palm * (0.77 + power * 0.48), unit * 0.11, unit * 0.34)
-  // Seat the object just beyond the pinch, away from the knuckles.
+  // The tracked input is the midpoint of thumb and index. Keep part
+  // of the model between them so that the thumb wraps the leading edge.
   const dir = p.outward ?? { x: 0, y: -1 }
+  const shift = p.palm ? 0.19 : 0.43
+  const edge = p.palm ? 0.14 : 0.42
   const hold = {
-    x: clamp(p.x + dir.x * px * 0.43, px * 0.42, v.width - px * 0.42),
-    y: clamp(p.y + dir.y * px * 0.43, px * 0.42, v.height - px * 0.42),
+    x: clamp(p.x + dir.x * px * shift, px * edge, v.width - px * edge),
+    y: clamp(p.y + dir.y * px * shift, px * edge, v.height - px * edge),
   }
   return { place: atDepth(hold, depth, v), size: (px * depth) / v.focal }
 }
@@ -45,11 +48,26 @@ export function grip(p: Sample, v: View, power: number) {
 export function solve(samples: Sample[], v: View, power: number, now: number) {
   const end = samples[samples.length - 1]
   const n = Math.min(v.width, v.height)
-  const first = samples.find((s) => end.time - s.time <= 154) ?? end
+  const recent = samples.filter((s) => end.time - s.time <= 170)
+  const first = recent[0]
   const dt = Math.max(48, end.time - first.time) / 1000
   const decay = clamp(1 - (now - end.time - 50) / 125, 0, 1)
-  const vx = ((end.x - first.x) * decay) / dt / n,
-    vy = ((end.y - first.y) * decay) / dt / n
+  // A least-squares velocity over recent samples is much less sensitive to
+  // a single landmark jumping during the instant the thumb opens.
+  const mean = recent.reduce((sum, s) => sum + (s.time - end.time), 0) / recent.length
+  let variance = 0,
+    sx = 0,
+    sy = 0
+  for (const s of recent) {
+    const t = s.time - end.time - mean
+    variance += t * t
+    sx += t * (s.x - first.x)
+    sy += t * (s.y - first.y)
+  }
+  const gain =
+    variance > 0 ? ((decay * 1000) / (variance * n)) * clamp((end.time - first.time) / 48, 0, 1) : 0
+  const vx = sx * gain,
+    vy = sy * gain
   const push = first.palm && end.palm ? clamp((first.palm - end.palm) / first.palm / dt, 0, 3) * decay : 0
   const speed = clamp(Math.hypot(vx, vy) * 0.32 + push * 0.21, 0, 1)
   // A slow release aims along the lens. A flick leads the reticle,

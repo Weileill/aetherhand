@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url'
 const dist = new URL('../dist/', import.meta.url)
 const digest = createHash('sha256')
 const shell = [],
-  tracking = []
+  tracking = [],
+  spatial = []
 for (const file of (await readdir(dist, { recursive: true, withFileTypes: true })).filter((f) =>
   f.isFile(),
 )) {
@@ -17,10 +18,13 @@ for (const file of (await readdir(dist, { recursive: true, withFileTypes: true }
   if (path === 'sw.js') continue
   digest.update(path).update(await readFile(new URL(path, dist)))
   if (path.startsWith('wasm/') && !/\.(js|wasm)$/.test(path)) continue
-  if (/^(models\/|wasm\/|assets\/vision\.worker)/.test(path)) tracking.push(path)
+  if (path.startsWith('models/') && path.endsWith('.txt')) continue
+  if (/^(models\/(depth-|efficientdet)|assets\/((depth|objects)\.worker|ort-wasm))/.test(path))
+    spatial.push(path)
+  else if (/^(models\/|wasm\/|assets\/vision\.worker)/.test(path)) tracking.push(path)
   else shell.push(path)
 }
 const worker = await readFile(new URL('./worker.js', import.meta.url), 'utf8')
 const version = digest.update(worker).digest('hex').slice(0, 14)
-const lists = JSON.stringify({ shell, tracking, version })
+const lists = JSON.stringify({ shell, tracking, spatial, version })
 await writeFile(new URL('sw.js', dist), 'const manifest=' + lists + '\n' + worker)

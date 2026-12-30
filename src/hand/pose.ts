@@ -21,7 +21,17 @@ function extended(p: Float32Array, joint: number, palm: number) {
 export function measure(p: Float32Array) {
   const palm = distance(p, 0, 9)
   if (palm < 1e-5) return null
-  const pointing =
-    extended(p, 5, palm) && !extended(p, 9, palm) && !extended(p, 13, palm) && !extended(p, 17, palm)
-  return { pointing, gap: distance(p, 4, 8) / palm }
+  const otherFingers =
+    Number(extended(p, 9, palm)) + Number(extended(p, 13, palm)) + Number(extended(p, 17, palm))
+  const pointing = otherFingers === 0 && extended(p, 5, palm)
+  // A relaxed grip leaves space for the object. The index and thumb
+  // should extend beyond the knuckles, unlike fingers folded into a fist.
+  const index = distance(p, 5, 8) / palm
+  const opposed =
+    otherFingers <= 1 &&
+    index > 0.51 &&
+    index < 0.9 &&
+    distance(p, 0, 8) > 1.22 * palm &&
+    distance(p, 0, 4) > 0.94 * palm
+  return { pointing, opposed, gap: distance(p, 4, 8) / palm }
 }

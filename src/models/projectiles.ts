@@ -19,8 +19,8 @@ import {
   type Material,
 } from 'three'
 
-export type Kind = 'swirl' | 'ink' | 'ice' | 'custom'
-type Solid = Exclude<Kind, 'custom'>
+export type Kind = 'swirl' | 'ink' | 'ice' | 'custom' | 'water'
+type Solid = Exclude<Kind, 'custom' | 'water'>
 type Impact = { root: Group; update: (age: number) => void }
 
 const tau = Math.PI * 2
@@ -566,7 +566,8 @@ function wave(color: string): Impact {
   }
 }
 
-export function contactBurst(kind: Kind, color: string): Impact {
+export function contactBurst(kind: Kind, color: string, normalY = 0): Impact {
+  const downhill = Math.sqrt(Math.max(0, 1 - normalY ** 2))
   if (kind === 'custom') return wave(color)
   const ice = kind === 'ice',
     thick = kind === 'swirl'
@@ -623,9 +624,9 @@ export function contactBurst(kind: Kind, color: string): Impact {
     for (let i = 0; i < drips.length; i++) {
       const d = drips[i],
         flow = ease((age - d.wait) / d.duration)
-      const width = Math.max(0.00001, d.radius * smooth(flow * 8))
+      const width = Math.max(0.00001, d.radius * smooth(flow * 8) * downhill)
       transform.position.set(d.x, -0.228 + 0.27 * d.x * d.x, 0.001)
-      transform.scale.set(width, 0.112 + flow * d.length, width)
+      transform.scale.set(width, 0.112 + flow * d.length * downhill, width)
       transform.updateMatrix()
       streams.setMatrixAt(i, transform.matrix)
     }

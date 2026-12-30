@@ -13,8 +13,11 @@ AetherHand 程式碼採用 [MIT 授權](LICENSE)。標誌和圖示為手寫 SVG�
 | Three.js 0.188.0 | [three.js](https://github.com/mrdoob/three.js) · [MIT](public/licenses/three.txt) |
 | MediaPipe Tasks Vision 1.5.0 | [Google AI Edge](https://github.com/google-ai-edge/mediapipe) · Apache-2.0。建置時從套件複製 [LICENSE](https://weileill.github.io/aetherhand/wasm/LICENSE) 與 [NOTICE](https://weileill.github.io/aetherhand/wasm/NOTICE) |
 | Hand Landmarker v1 float16 | [Google 模型原檔](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) · [LiteRT 模型頁](https://huggingface.co/litert-community/MediaPipe-HandLandmarker-Full) · Apache-2.0 |
+| EfficientDet-Lite0 int8 v1 | [Google 模型原檔](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite) · [LiteRT 模型頁](https://huggingface.co/litert-community/MediaPipe-ObjectDetector-EfficientDet-Lite0) · [Apache-2.0](public/models/Apache-2.0.txt) |
+| Depth Anything V2 Small | [原始模型](https://github.com/DepthAnything/Depth-Anything-V2) · [ONNX Community 量化版本](https://huggingface.co/onnx-community/depth-anything-v2-small/blob/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx) · [Apache-2.0](public/models/Apache-2.0.txt) |
+| ONNX Runtime Web 1.31.1 | [Microsoft](https://github.com/microsoft/onnxruntime/tree/v1.31.1/js/web) · [MIT](public/models/onnxruntime.LICENSE.txt) · [第三方授權](public/models/onnxruntime.NOTICES.txt) |
 | Figtree | [The Figtree Project Authors](https://github.com/erikdkennedy/figtree) · [SIL OFL 1.1](public/fonts/OFL.txt) |
 
-模型 SHA-256 為 `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`。
+三個模型均以原始檔案內容隨附。[建置程式](scripts/assets.mjs)記錄並核對每一份的 SHA-256。
 
 本機驗證另使用 Google MediaPipe 的 [pointing_up 測試影像](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg)、MixPG 的 [Right hand front](https://commons.wikimedia.org/wiki/File:Right_hand_front.jpg)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）與 Steven H. Keys 的 [OK Sign](https://commons.wikimedia.org/wiki/File:OK_Sign.jpg)（Cheeser1 調整背景，[CC BY 2.5](https://creativecommons.org/licenses/by/2.5/)）。照片按比例縮放、平移或切換，供模擬鏡頭辨識時序。這些照片及其衍生測試影片不隨程式發佈。

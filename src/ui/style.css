@@ -472,6 +472,38 @@ button.glass.hand-over,
   border-radius: 50%;
   clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 50%, 50% 50%, 50% 0, 0 0);
 }
+#reticle[data-surface='depth']::after {
+  clip-path: none;
+}
+#reticle[data-surface='object']::after {
+  border-radius: 5px;
+  inset: 0;
+  clip-path: polygon(
+    0 0,
+    22% 0,
+    22% 30%,
+    78% 30%,
+    78% 0,
+    100% 0,
+    100% 22%,
+    70% 22%,
+    70% 78%,
+    100% 78%,
+    100% 100%,
+    78% 100%,
+    78% 70%,
+    22% 70%,
+    22% 100%,
+    0 100%,
+    0 78%,
+    30% 78%,
+    30% 22%,
+    0 22%
+  );
+}
+#reticle[data-surface='object']::before {
+  inset: 6px;
+}
 #reticle i {
   width: 7px;
   height: 7px;

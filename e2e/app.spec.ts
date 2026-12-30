@@ -51,7 +51,7 @@ test('a swipe opens the tool menu, a held prank can be thrown and cleared withou
 }) => {
   const tracking: string[] = []
   page.on('request', (req) => {
-    if (/hand_landmarker|vision\.worker|\/wasm\//.test(req.url())) tracking.push(req.url())
+    if (/\/models\/|\.worker-|ort-wasm|\/wasm\//.test(req.url())) tracking.push(req.url())
   })
   await page.goto('./')
   await page.locator('#demo').click()
@@ -68,6 +68,25 @@ test('a swipe opens the tool menu, a held prank can be thrown and cleared withou
   await page.locator('#reset').click()
   await expect(page.locator('#reset')).toBeHidden()
   expect(tracking).toEqual([])
+})
+
+test('scoop water in portrait, release it, and clear the scene', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => {
+    if (m.text().includes('SHADER_ERROR')) errors.push(m.text())
+  })
+  await page.goto('./')
+  await page.locator('#demo').click()
+  await choose(page, 'throw')
+  await item(page, 'water').click()
+  await expect(page.locator('#current')).toHaveText('潑水')
+  await grab(page, 168, 527)
+  await expect(page.locator('#float')).toBeHidden()
+  await page.locator('#reset').click()
+  await expect(page.locator('#reset')).toBeHidden()
+  expect(errors).toEqual([])
 })
 
 test('a closed drawing becomes an equipped solid and a valid GLB', async ({ page }) => {
@@ -203,6 +222,53 @@ test('rear camera, real tracking worker, shutter, frozen reference and offline r
   await expect(page.locator('#entry')).toBeVisible()
   await page.locator('#start').click()
   await ready()
+})
+
+test('both auxiliary models run on the camera image, independent of hand tracking', async ({ page }) => {
+  test.setTimeout(110000)
+  await page.addInitScript(() => {
+    const BackgroundWorker = window.Worker
+    window.Worker = class extends BackgroundWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options)
+        this.addEventListener('message', ({ data }) => {
+          if (data.distance?.some((v: number) => v > 0)) document.body.dataset.depth = 'ok'
+          if (Array.isArray(data.boxes)) document.body.dataset.objects = 'ok'
+        })
+      }
+    }
+    // A stationary landscape exercises real depth inference without camera
+    // permissions or any test footage of the user.
+    navigator.mediaDevices.getUserMedia = async () => {
+      const img = new Image()
+      img.src = new URL('./jiufen.jpg', document.baseURI).href
+      await img.decode()
+      const canvas = document.createElement('canvas')
+      canvas.width = 720
+      canvas.height = 480
+      const context = canvas.getContext('2d')!
+      const stream = canvas.captureStream(12)
+      const timer = window.setInterval(() => {
+        if (!stream.active) {
+          clearInterval(timer)
+          return
+        }
+        context.drawImage(img, 0, 0, canvas.width, canvas.height)
+      }, 75)
+      return stream
+    }
+  })
+  await page.goto('./')
+  await page.locator('#start').click()
+  await expect(page.locator('body')).toHaveAttribute('data-depth', 'ok', { timeout: 85000 })
+  await expect(page.locator('body')).toHaveAttribute('data-objects', 'ok')
+  await page.mouse.move(375, 562)
+  await page.mouse.down()
+  await expect(page.locator('#reticle')).toHaveAttribute('data-surface', /depth|object/)
+  await page.mouse.up()
+  await expect(page.locator('#reset')).toBeVisible()
+  await page.locator('#stop').click()
+  await expect(page.locator('#entry')).toBeVisible()
 })
 
 test('a local clip records the composite, plays back and downloads', async ({ page }) => {

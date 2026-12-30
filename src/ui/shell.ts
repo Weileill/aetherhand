@@ -3,7 +3,13 @@ import type { Kind } from '../models/projectiles'
 import type { Tool } from '../types'
 export const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 export const colors = ['#14bcec', '#f24583', '#ffab37', '#6dddad', '#a386ff', '#fafafa']
-export const objects: Record<Kind, string> = { ice: '冰晶', ink: '彩墨', swirl: '便便', custom: '自塑物' }
+export const objects: Record<Kind, string> = {
+  ice: '冰晶',
+  water: '潑水',
+  ink: '彩墨',
+  swirl: '便便',
+  custom: '自塑物',
+}
 const names: Record<Tool, string> = {
   throw: '實景投擲',
   make: '手繪造物',
@@ -22,6 +28,7 @@ const tools: [Command, string, Icon][] = [
 ]
 const kinds: [Command, string, Icon][] = [
   ['ice', objects.ice, 'ice'],
+  ['water', objects.water, 'water'],
   ['ink', objects.ink, 'ink'],
   ['swirl', objects.swirl, 'swirl'],
   ['custom', objects.custom, 'make'],
@@ -148,19 +155,21 @@ export function help() {
     '手勢操作',
     `<div class="help">
   <p><strong>食指上滑</strong>　只伸食指，其他手指收起，向上滑叫出選單。指向一列，再捏合拇指和食指選取。選「實景投擲」可切換物件。</p>
-  <p><strong>捏合成形</strong>　保持手掌在鏡頭裡。捏住後小幅搓動讓物件變大。用鏡頭對準目標，移動手指微調準星，再鬆開。揮得越快，飛得越快。</p>
+  <p><strong>捏合成形</strong>　拇指和食指靠攏，稍微留縫也可以。小幅搓動讓物件變大。用鏡頭對準目標，再鬆指或向前甩出。</p>
+  <p><strong>潑水</strong>　選「實景投擲」裡的「潑水」。掌心朝上，手指微彎向上撈。等掌中聚水後，手腕向前快速一甩。慢慢把手翻回來就會放掉水。</p>
   <p><strong>手繪造物</strong>　選色，捏合畫出封閉輪廓。鬆手成形後再次捏合即可投出。離開前可將最新造物匯出為 GLB。</p>
   <p><strong>量尺與畫筆</strong>　可定格背景再標記。量尺依已知長度校正，僅適合估算同一平面。截圖會保留標記，拍照只留下相機原圖。</p>
   <p><strong>錄製短片</strong>　選好物件後再選錄影，倒數三秒開始。只錄畫面，最長十秒。點「停止錄影」可提前結束，切到背景會取消。</p>
   <p><strong>觸控與滑鼠</strong>　從底部向上滑或按 ↑ 開選單。長按、拖曳再放開即可投擲。按 Esc 返回。</p>
-  <p>落點會跟隨畫面紋理。純色表面、遮擋及快速移動會降低追蹤穩定度。</p>
+  <p>準星合成整圈代表已估出表面，出現四角代表辨識到物件。鏡頭用單張影像估算遠近，初次載入期間仍可投擲。純色、逆光或快速轉動手機會影響準確度。</p>
   </div>`,
   )
 }
 export function privacy() {
   modal(
     '相機與隱私',
-    `<p>按下開啟後才會要求鏡頭權限。預設只啟動後鏡頭。AetherHand 在本機分析手勢與目標附近的明暗變化，不上傳影像，不開啟麥克風。離開分頁即停止相機。</p>
+    `<p>按下開啟後才會要求鏡頭權限，預設使用後鏡頭。手勢、物件和相對深度都在裝置上分析，不上傳影像，不開啟麥克風。離開分頁即停止相機。</p>
+  <p>第一次實景投擲會在背景下載約 47 MB 的額外模型與運算程式。深度來自單鏡頭估算，未使用 LiDAR。</p>
   <p>MediaPipe 會將效能及使用量指標傳送給 Google。<a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">查看說明</a></p>
   <p>練習背景為 Jun Jie Yam 拍攝的 <a href="https://commons.wikimedia.org/wiki/File:Sunset_in_Jiufen,_Taiwan_-_July_2023.jpg" target="_blank" rel="noopener">九份夕陽</a>，採 <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a> 授權。</p>`,
   )

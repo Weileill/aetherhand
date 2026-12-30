@@ -16,6 +16,7 @@ import {
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { cover, project, type Rect } from './layout'
 import { HandMask } from './occlusion'
+import { DepthMask } from './depth-mask'
 import { projection, clamp, type View } from '../game/flight'
 import type { CameraFrame, RawHand } from '../types'
 
@@ -60,6 +61,8 @@ export class Studio {
   private slow = 0
   private limited = false
   readonly props = new Group()
+  readonly grasp = new Group()
+  readonly depthMask = new DepthMask()
   crop!: Rect
   view!: View
   mirror = false
@@ -85,7 +88,7 @@ export class Studio {
     this.key.position.set(-3, 6, 4)
     const edge = new DirectionalLight(0xc8dcff, 1.1)
     edge.position.set(3, 3, -5)
-    this.scene.add(this.props, this.hand.mesh, this.key, this.hemi, edge)
+    this.scene.add(this.props, this.grasp, this.depthMask.mesh, this.hand.mesh, this.key, this.hemi, edge)
     this.probe.canvas.width = 12
     this.probe.canvas.height = 8
     this.resize()
@@ -177,7 +180,7 @@ export class Studio {
     this.render(false)
   }
   render(gripping: boolean, dt = 0) {
-    if (!this.props.visible || this.props.children.length === 0) {
+    if (!this.props.visible || (!this.props.children.length && !this.grasp.children.length)) {
       if (this.filled) this.renderer.clear()
       this.filled = false
       return
@@ -190,8 +193,30 @@ export class Studio {
         this.renderer.setPixelRatio(this.ratio())
       }
     }
-    this.hand.set(this.skin, this.view, gripping)
-    this.renderer.render(this.scene, this.camera)
+    // A held object sits in front of the palm, while older splashes
+    // stay behind the whole hand. Only run two passes if both exist.
+    const drawingWorld = !!this.props.children.length
+    if (drawingWorld) {
+      this.grasp.visible = false
+      this.hand.set(this.skin, this.view, false)
+      this.renderer.render(this.scene, this.camera)
+      this.grasp.visible = true
+    }
+    if (this.grasp.children.length) {
+      const mask = this.depthMask.mesh
+      const visible = mask.visible
+      mask.visible = false
+      this.props.visible = false
+      this.hand.set(this.skin, this.view, gripping)
+      if (drawingWorld) {
+        this.renderer.autoClear = false
+        this.renderer.clearDepth()
+      }
+      this.renderer.render(this.scene, this.camera)
+      this.renderer.autoClear = true
+      this.props.visible = true
+      mask.visible = visible
+    }
     this.filled = true
   }
   composite(c: CanvasRenderingContext2D, ink: HTMLCanvasElement) {
@@ -200,7 +225,8 @@ export class Studio {
     c.setTransform(width / this.view.width, 0, 0, height / this.view.height, 0, 0)
     c.drawImage(this.backdrop, x, y, w, h)
     c.resetTransform()
-    if (this.props.visible && this.props.children.length) c.drawImage(this.canvas, 0, 0, width, height)
+    if (this.props.visible && (this.props.children.length || this.grasp.children.length))
+      c.drawImage(this.canvas, 0, 0, width, height)
     c.drawImage(ink, 0, 0, width, height)
   }
   capture(ink: HTMLCanvasElement, gripping: boolean) {

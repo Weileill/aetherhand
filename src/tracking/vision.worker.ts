@@ -30,6 +30,9 @@ worker.onmessage = async ({ data }: MessageEvent<VisionRequest>) => {
         },
         runningMode: 'VIDEO',
         numHands: data.hands,
+        minHandDetectionConfidence: 0.35,
+        minHandPresenceConfidence: 0.38,
+        minTrackingConfidence: 0.35,
       })
       reply({ type: 'ready' })
       return
