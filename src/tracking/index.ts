@@ -1,20 +1,44 @@
 import { FrameRing, copyFrame, surface } from '../camera/frames'
 import { openCamera, watchFrames } from '../camera/stream'
+import { recall, remember } from '../storage'
 import type { CameraFrame } from '../types'
 import type { VisionRequest, VisionReply } from './messages'
+import { Pace, Trial, type Reading } from './trial'
+
+type Delegate = 'CPU' | 'GPU'
+interface Model {
+  worker: Worker
+  delegate: Delegate
+  ready: boolean
+  /** When the frame in progress was sent, or 0. */
+  sent: number
+}
 
 /** A camera session is single-use. Stop it before switching cameras. */
 export class Tracker {
   private readonly controller = new AbortController()
   private started = false
+  private readonly pace = new Pace()
+  private model?: Model
+  private rival?: Model
 
   constructor(
     private readonly onFrame: (frame: CameraFrame) => void,
     private readonly onError: (error: Error) => void,
-    private readonly preview?: (video: HTMLVideoElement, mirrored: boolean) => void,
+    /** A picture without hand positions, to be displayed right away. */
+    private readonly preview?: (
+      source: HTMLVideoElement | HTMLCanvasElement,
+      mirrored: boolean,
+      timeMs: number,
+    ) => void,
   ) {}
 
-  async start(facing: 'user' | 'environment', hands: 1 | 2, delegate: 'CPU' | 'GPU' = 'CPU') {
+  get status() {
+    const { ms, live } = this.pace
+    return { inferenceMs: ms, live, delegate: this.model?.delegate, trial: !!this.rival }
+  }
+
+  async start(facing: 'user' | 'environment', hands: 1 | 2) {
     const { signal } = this.controller
     signal.throwIfAborted()
     if (this.started) throw new Error('相機已啟動。')
@@ -32,27 +56,22 @@ export class Tracker {
       signal.throwIfAborted()
       if (track.readyState === 'ended') throw new Error('相機已中斷，請重新開啟。')
       const frames = new FrameRing(surface)
-      const thumbnail = new OffscreenCanvas(1, 1).getContext('2d', { alpha: false })
-      if (!thumbnail) throw new Error('此瀏覽器無法使用手勢追蹤。')
-      const worker = new Worker(new URL('./vision.worker.ts', import.meta.url), { type: 'module' })
-      signal.addEventListener('abort', () => worker.terminate(), { once: true })
-
-      const dispatch = () => {
-        const frame = frames.take()
-        if (!frame) return
-        const {
-          surface: { canvas },
-          frameId,
-          timeMs,
-        } = frame
-        const scale = Math.min(1, 480 / Math.min(canvas.width, canvas.height))
-        copyFrame(thumbnail, canvas, Math.round(canvas.width * scale), Math.round(canvas.height * scale))
-        const image = thumbnail.canvas.transferToImageBitmap()
-        worker.postMessage({ type: 'detect', image, frameId, timeMs } satisfies VisionRequest, [image])
-      }
+      const context = new OffscreenCanvas(1, 1).getContext('2d', { alpha: false })
+      if (!context) throw new Error('此瀏覽器無法使用手勢追蹤。')
+      const thumbnail = context
+      const base = new URL(import.meta.env.BASE_URL, document.baseURI).href
 
       await new Promise<void>((resolve, reject) => {
         let ready = false
+        let watchdog: number | undefined
+        let found = 0
+        let trial: Trial | undefined
+        let halves: { id: number; cpu?: Reading; gpu?: Reading } | undefined
+        // A 'trying' marker surviving a restart may indicate a driver crash.
+        const known = recall('delegate')
+        if (known === 'trying') remember('delegate', 'CPU')
+        let tested = known === 'trying' || known === 'CPU'
+
         const fail = (reason: unknown) => {
           if (signal.aborted) return
           const error = reason instanceof Error ? reason : new Error(String(reason))
@@ -60,52 +79,178 @@ export class Tracker {
           this.stop()
           this.onError(error)
         }
+        const send = (model: Model, canvas: HTMLCanvasElement, frameId: number, timeMs: number) => {
+          const scale = Math.min(1, 480 / Math.min(canvas.width, canvas.height))
+          copyFrame(thumbnail, canvas, Math.round(canvas.width * scale), Math.round(canvas.height * scale))
+          const image = thumbnail.canvas.transferToImageBitmap()
+          model.sent = performance.now()
+          model.worker.postMessage({ type: 'detect', image, frameId, timeMs } satisfies VisionRequest, [
+            image,
+          ])
+        }
+        const dispatch = () => {
+          const model = this.model
+          if (!model?.ready || model.sent) return
+          const frame = frames.take()
+          if (!frame) return
+          const {
+            surface: { canvas },
+            frameId,
+            timeMs,
+          } = frame
+          send(model, canvas, frameId, timeMs)
+          const { rival } = this
+          if (rival?.ready && !rival.sent && found) {
+            halves = { id: frameId }
+            try {
+              send(rival, canvas, frameId, timeMs)
+            } catch {
+              conclude('CPU')
+            }
+          }
+        }
+        const conclude = (verdict?: Delegate) => {
+          clearInterval(watchdog)
+          // Too few matching frames is inconclusive. Retry on a later visit.
+          remember('delegate', verdict ?? known)
+          trial = halves = undefined
+          const { rival, model } = this
+          this.rival = undefined
+          if (verdict !== 'GPU') return rival?.worker.terminate()
+          model?.worker.terminate()
+          this.model = rival
+          this.pace.reset()
+          // Release the frame that the terminated worker may have been using.
+          frames.discard()
+          dispatch()
+        }
+        const challenge = () => {
+          tested = true
+          remember('delegate', 'trying')
+          trial = new Trial()
+          const started = performance.now()
+          let lastHand = started
+          try {
+            const rival = (this.rival = launch('GPU'))
+            watchdog = window.setInterval(() => {
+              const now = performance.now()
+              if (found) lastHand = now
+              if ((!rival.ready && now - started > 6000) || (rival.sent && now - rival.sent > 2500))
+                conclude('CPU')
+              else if (now - lastHand > 3000 || now - started > 15000) conclude()
+            }, 250)
+          } catch {
+            conclude('CPU')
+          }
+        }
+        // Without its worker the current frame would block the ring forever.
+        const recover = () => {
+          remember('delegate', 'CPU')
+          this.model?.worker.terminate()
+          this.model = undefined
+          this.pace.reset()
+          frames.discard()
+          this.model = launch('CPU')
+        }
+        const compare = (model: Model, id: number, reading: Reading) => {
+          if (!trial || halves?.id !== id) return
+          halves[model === this.rival ? 'gpu' : 'cpu'] = reading
+          if (!halves.cpu || !halves.gpu) return
+          const verdict = trial.add(halves.cpu, halves.gpu)
+          halves = undefined
+          if (verdict) conclude(verdict)
+        }
+        const launch = (delegate: Delegate): Model => {
+          const worker = new Worker(new URL('./vision.worker.ts', import.meta.url), { type: 'module' })
+          const model: Model = { worker, delegate, ready: false, sent: 0 }
+          signal.addEventListener('abort', () => worker.terminate(), { once: true })
+          const lost = (reason: unknown) => {
+            if (signal.aborted) return
+            if (model === this.rival) conclude('CPU')
+            else if (model !== this.model) return
+            else if (delegate === 'GPU') recover()
+            else fail(reason)
+          }
+          worker.onerror = (event) => {
+            event.preventDefault()
+            lost(new Error(event.message || '手勢追蹤無法啟動。'))
+          }
+          worker.onmessageerror = () => lost(new Error('無法取得手勢追蹤結果。'))
+          worker.onmessage = ({ data }: MessageEvent<VisionReply>) => {
+            if (signal.aborted || (model !== this.model && model !== this.rival)) return
+            if (data.type === 'error') return lost(new Error(data.reason))
+            if (data.type === 'ready') {
+              model.ready = true
+              if (model === this.rival || ready) return
+              ready = true
+              resolve()
+              capture()
+              return
+            }
+            model.sent = 0
+            if (model === this.rival) return compare(model, data.frameId, data)
+            const frame = frames.finish(data.frameId)
+            if (!frame) return
+            this.pace.add(data.inferenceMs)
+            found = data.hands.length ? found + 1 : 0
+            // Only slow phones need a second opinion, and only once a hand
+            // has been in view for a while to compare the results.
+            if (!tested && found > (known === 'GPU' ? 6 : 40) && this.pace.ms > 24) challenge()
+            // Before the next frame is sent, which starts a new comparison.
+            compare(model, data.frameId, data)
+            try {
+              dispatch()
+              this.onFrame({
+                source: frame.surface.canvas,
+                mirrored,
+                frameId: frame.frameId,
+                timeMs: frame.timeMs,
+                inferenceMs: data.inferenceMs,
+                hands: data.hands,
+                live: this.pace.live,
+              })
+            } catch (error) {
+              return fail(error)
+            }
+          }
+          try {
+            worker.postMessage({ type: 'init', base, hands, delegate } satisfies VisionRequest)
+          } catch (error) {
+            worker.terminate()
+            throw error
+          }
+          return model
+        }
         const capture = () => {
           try {
             if (!video.videoWidth || !video.videoHeight) return
-            const target = frames.write(performance.now())
+            const now = performance.now()
+            const { model } = this
+            if (model?.delegate === 'GPU' && model.sent && now - model.sent > 2500) recover()
+            const target = frames.write(now)
             copyFrame(target, video, video.videoWidth, video.videoHeight)
+            if (this.pace.live) this.preview?.(target.canvas, mirrored, now)
             dispatch()
           } catch (error) {
             fail(error)
           }
         }
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearInterval(watchdog)
+            if (trial) remember('delegate', known)
+            reject(signal.reason)
+          },
+          { once: true },
+        )
         track.addEventListener('ended', () => fail(new Error('相機已中斷，請重新開啟。')), { signal })
-        worker.onerror = (event) => fail(new Error(event.message || '手勢追蹤無法啟動。'))
-        worker.onmessageerror = () => fail(new Error('無法取得手勢追蹤結果。'))
-        worker.onmessage = ({ data }: MessageEvent<VisionReply>) => {
-          if (signal.aborted) return
-          if (data.type === 'error') return fail(new Error(data.reason))
-          if (data.type === 'ready') {
-            ready = true
-            resolve()
-            capture()
-            return
-          }
-          const frame = frames.finish(data.frameId)
-          if (!frame) return
-          try {
-            dispatch()
-            this.onFrame({
-              source: frame.surface.canvas,
-              mirrored,
-              frameId: frame.frameId,
-              timeMs: frame.timeMs,
-              inferenceMs: data.inferenceMs,
-              hands: data.hands,
-            })
-          } catch (error) {
-            fail(error)
-          }
-        }
         // Display the rear camera while the first visit is still loading the model.
         watchFrames(video, signal, () => {
           if (ready) capture()
-          else this.preview?.(video, mirrored)
+          else this.preview?.(video, mirrored, performance.now())
         })
-        const base = new URL(import.meta.env.BASE_URL, document.baseURI).href
-        worker.postMessage({ type: 'init', base, hands, delegate } satisfies VisionRequest)
+        this.model = launch('CPU')
       })
     } catch (error) {
       this.stop()

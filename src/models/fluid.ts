@@ -203,6 +203,7 @@ export class Fluid {
   private ready = false
   private clock = 0
   private duration = 0
+  private solid = true
   size = 0.16
   time = 0
 
@@ -239,7 +240,8 @@ export class Fluid {
     }
   }
 
-  hold(p: Vector3, diameter: number, fill: number, dt: number) {
+  /** `level`: Y is known to be vertical. Otherwise guess the camera's pitch. */
+  hold(p: Vector3, diameter: number, fill: number, dt: number, level = false) {
     const d = (this.size = Math.max(0.012, diameter * Math.cbrt(Math.max(0, Math.min(1, fill)))))
     dt = Math.max(1 / 240, Math.min(dt, 0.055))
     this.clock += dt
@@ -261,7 +263,10 @@ export class Fluid {
     this.agitation = Math.min(1, Math.hypot(this.tiltX.x, this.tiltZ.x, this.heave.x) * 1.72)
     // Lacking a calibrated camera pitch, assume the lens is above the
     // cupped palm. Keep the free surface in view as the wrist rises.
-    const pitch = Math.max(0.065, Math.min(0.52, 0.343 + 0.77 * Math.atan2(p.y, -p.z)))
+    const elevation = Math.atan2(p.y, -p.z)
+    const pitch = level
+      ? Math.max(0, Math.min(0.52, 0.16 + elevation))
+      : Math.max(0.065, Math.min(0.52, 0.343 + 0.77 * elevation))
     this.palmNormal.set(0, Math.cos(pitch), Math.sin(pitch))
     for (const q of this.nodes) {
       if (q.parent >= 0) {
@@ -300,7 +305,9 @@ export class Fluid {
     return d * thickness * 0.5
   }
 
-  release(p: Vector3, target: Vector3, duration: number, normal: Vector3) {
+  /** Without a `solid` surface at the target the drops fall past it. */
+  release(p: Vector3, target: Vector3, duration: number, normal: Vector3, solid = true) {
+    this.solid = solid
     if (!this.ready) this.hold(p, 0.16, 1, STEP)
     this.duration = Math.max(0.1, duration)
     this.goal.copy(target)
@@ -425,9 +432,10 @@ export class Fluid {
       const dist = delta.subVectors(q, this.goal).dot(this.wet.normal)
       if (q.phase === SPRAY) {
         if (dist < 0) this.impact(q, dist)
-        else if (q.y < this.goal.y - 1.3 || q.z > -0.08 || this.time > this.duration + 1.21) q.phase = SPENT
-      } else if (dist <= 0 && this.time > this.duration * 0.45) this.impact(q, dist)
-      else if (this.time > this.duration + 1.21 || q.z > -0.035) q.phase = SPENT
+        // Gravity defines this frame. Local +Z may be in front of the lens.
+        else if (q.y < this.goal.y - 1.3 || this.time > this.duration + 1.21) q.phase = SPENT
+      } else if (this.solid && dist <= 0 && this.time > this.duration * 0.45) this.impact(q, dist)
+      else if (this.time > this.duration + 1.21) q.phase = SPENT
     }
   }
 

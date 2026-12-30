@@ -212,9 +212,19 @@ test('rear camera, real tracking worker, shutter, frozen reference and offline r
   expect(png.readUInt32BE(20)).toBeGreaterThan(200)
   await expect
     .poll(() =>
-      page.evaluate(
-        async () => !!(await caches.match(new URL('./models/hand_landmarker.task', document.baseURI))),
-      ),
+      page.evaluate(async () => {
+        const urls = (
+          await Promise.all((await caches.keys()).map(async (key) => (await caches.open(key)).keys()))
+        )
+          .flat()
+          .map((request) => new URL(request.url).pathname)
+        return [
+          '/models/hand_landmarker.task',
+          '/wasm/vision_wasm_module_internal.js',
+          '/wasm/vision_wasm_module_internal.wasm',
+          '/assets/vision.worker-',
+        ].every((part) => urls.some((url) => url.includes(part)))
+      }),
     )
     .toBe(true)
   await context.setOffline(true)
@@ -262,7 +272,8 @@ test('both auxiliary models run on the camera image, independent of hand trackin
   await page.locator('#start').click()
   await expect(page.locator('body')).toHaveAttribute('data-depth', 'ok', { timeout: 85000 })
   await expect(page.locator('body')).toHaveAttribute('data-objects', 'ok')
-  await page.mouse.move(375, 562)
+  // The roofs in the lower left are within reach, the sea is not.
+  await page.mouse.move(375, 700)
   await page.mouse.down()
   await expect(page.locator('#reticle')).toHaveAttribute('data-surface', /depth|object/)
   await page.mouse.up()
@@ -313,4 +324,196 @@ test('phone controls stay visible and the tools remain usable in landscape', asy
     [311, 112],
   ])
   for (const b of await page.locator('#tools button').all()) await expect(b).toBeInViewport({ ratio: 1 })
+})
+
+/** Replace the hand model by a script. Everything after it is real: the
+ * worker protocol, frame locking, projection, gestures and rendering. */
+async function puppet(page: Page, ms = { CPU: 12, GPU: 12 }) {
+  await page.addInitScript((ms) => {
+    const state = { fingers: [0, 0, 0, 0, 0], pinch: false, x: 0.5, y: 0.55, visible: false, back: false }
+    Object.assign(window, { hand: state, delegates: [] as string[] })
+    const joints = () => {
+      const list = [[0, 0, 0]]
+      const chain = (x: number, y: number, angle: number, bones: number[], bend: number) => {
+        list.push([x, y, 0])
+        let p = [x, y, 0]
+        bones.forEach((l, i) => {
+          const fold = bend * [1.35, 3, 3.9][i]
+          p = [
+            p[0] + l * Math.sin(angle) * Math.cos(fold),
+            p[1] + l * Math.cos(angle) * Math.cos(fold),
+            p[2] + l * Math.sin(fold),
+          ]
+          list.push(p)
+        })
+      }
+      const [thumb, ...rest] = state.fingers
+      chain(0.026, 0.02, 0.74 - thumb * 1.2, [0.036, 0.03, 0.025], thumb * 0.3)
+      const roots = [
+        [0.028, 0.088],
+        [0.008, 0.092],
+        [-0.012, 0.087],
+        [-0.03, 0.078],
+      ]
+      roots.forEach(([x, y], i) => chain(x, y, (1.4 - i) * 0.2, [0.04, 0.026, 0.021], rest[i]))
+      if (state.pinch) list[4] = [list[8][0] + 0.006, list[8][1] - 0.008, list[8][2]]
+      return state.back ? list.map(([x, y, z]) => [-x, y, -z]) : list
+    }
+    const Original = window.Worker
+    window.Worker = class extends EventTarget {
+      onmessage?: (e: { data: unknown }) => void
+      delegate = 'CPU'
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super()
+        if (!String(url).includes('vision.worker')) return new Original(url, options) as never
+      }
+      postMessage(data: { type: string; delegate: string; image: ImageBitmap; frameId: number }) {
+        if (data.type === 'init') {
+          this.delegate = data.delegate
+          ;(window as unknown as { delegates: string[] }).delegates.push(data.delegate)
+          setTimeout(() => this.onmessage?.({ data: { type: 'ready' } }), 20)
+          return
+        }
+        const { width, height } = data.image
+        data.image.close()
+        const hands: object[] = []
+        if (state.visible) {
+          const world = new Float32Array(63),
+            image = new Float32Array(63)
+          // At half a metre. The lens covers about 62 degrees.
+          const scale = Math.max(width, height) / 1.2 / 0.5
+          joints().forEach(([x, y, z], i) => {
+            world.set([x, -y, -z], 3 * i)
+            image.set([state.x + (x * scale) / width, state.y - ((y - 0.06) * scale) / height, 0], 3 * i)
+          })
+          hands.push({ image, world, side: 'right', confidence: 0.96 })
+        }
+        const inferenceMs = ms[this.delegate as 'CPU']
+        if (inferenceMs < 0) return // Simulate a driver that never returns a prediction.
+        setTimeout(
+          () => this.onmessage?.({ data: { type: 'result', frameId: data.frameId, inferenceMs, hands } }),
+          inferenceMs,
+        )
+      }
+      terminate() {
+        this.onmessage = undefined
+      }
+    } as never
+  }, ms)
+}
+type Puppet = { fingers: number[]; pinch: boolean; x: number; y: number; visible: boolean; back: boolean }
+const act = (page: Page, change: Partial<Puppet>) =>
+  page.evaluate((c) => void Object.assign((window as unknown as { hand: Puppet }).hand, c), change)
+
+test('a hand calls the wheel, picks by direction and fist, then pinches, aims and throws', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 402, height: 874 })
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => {
+    if (m.text().includes('SHADER_ERROR')) errors.push(m.text())
+  })
+  await puppet(page)
+  await fakeRear(page)
+  await page.goto('./')
+  await page.locator('#start').click()
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  const ring = page.locator('#ring')
+  await act(page, { visible: true })
+  await expect(ring).toHaveClass('open')
+  await expect(page.locator('#float')).toBeHidden()
+  await act(page, { x: 0.68 })
+  await expect(page.locator('[data-ring=ink]')).toHaveClass('active')
+  await act(page, { fingers: [0.6, 1, 1, 1, 1] })
+  await expect(ring).toBeHidden()
+  await expect(page.locator('#current')).toHaveText('彩墨')
+  // The same fist neither grabs nor calls the wheel again when it opens.
+  await page.waitForTimeout(600)
+  await expect(page.locator('#reticle')).toBeHidden()
+  await act(page, { fingers: [0, 0, 0, 0, 0] })
+  await page.waitForTimeout(900)
+  await expect(ring).toBeHidden()
+
+  await act(page, { x: 0.5, y: 0.7, back: true, fingers: [0, 0.4, 1, 1, 1], pinch: true })
+  await expect(page.locator('#reticle')).toBeVisible()
+  await expect(ring).toBeHidden()
+  const drawn = () =>
+    page.locator('#path').evaluate((c: HTMLCanvasElement) => {
+      const { data } = c.getContext('2d')!.getImageData(0, 0, c.width, c.height)
+      return data.some((v) => v > 0)
+    })
+  expect(await drawn()).toBe(true)
+  await act(page, { pinch: false, fingers: [0, 0, 0, 0, 0] })
+  await expect(page.locator('#reticle')).toBeHidden()
+  await expect(page.locator('#reset')).toBeVisible()
+  await expect.poll(drawn).toBe(false)
+  expect(errors).toEqual([])
+})
+
+test('a slow phone keeps a fluent picture and moves the hand model to a faster GPU', async ({ page }) => {
+  await puppet(page, { CPU: 95, GPU: 22 })
+  await fakeRear(page)
+  await page.goto('./?debug')
+  await page.locator('#start').click()
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  await act(page, { visible: true, back: true })
+  const debug = page.locator('#debug')
+  await expect(debug).toContainText('picture live')
+  await expect(debug).toContainText(/hand \d+ ms GPU/, { timeout: 30000 })
+  await expect(debug).toContainText('picture locked')
+  expect(await page.evaluate(() => (window as unknown as { delegates: string[] }).delegates)).toEqual([
+    'CPU',
+    'GPU',
+  ])
+  expect(await page.evaluate(() => localStorage.getItem('aetherhand:delegate'))).toBe('GPU')
+})
+
+test('a GPU trial that never answers times out without interrupting CPU tracking', async ({ page }) => {
+  await puppet(page, { CPU: 37, GPU: -1 })
+  await fakeRear(page)
+  await page.goto('./?debug')
+  await page.locator('#start').click()
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  await act(page, { visible: true, back: true })
+  const debug = page.locator('#debug')
+  await expect(debug).toContainText('testing GPU')
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('aetherhand:delegate'))).toBe('CPU')
+  await expect(debug).not.toContainText('testing GPU')
+  await act(page, { visible: false })
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  await act(page, { visible: true, back: true })
+  await expect(page.locator('#live')).toHaveText('追蹤中')
+})
+
+test('the wheel also works by touch and keyboard and stays inside a small screen', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('./')
+  await page.locator('#demo').click()
+  const current = page.locator('#current'),
+    ring = page.locator('#ring')
+  await current.click()
+  for (const box of await Promise.all((await ring.locator('button').all()).map((b) => b.boundingBox()))) {
+    expect(box!.x).toBeGreaterThanOrEqual(0)
+    expect(box!.x + box!.width).toBeLessThanOrEqual(320)
+  }
+  await page.locator('[data-ring=ink]').click()
+  await expect(ring).toBeHidden()
+  await expect(current).toHaveText('彩墨')
+  // Nothing has been drawn yet, so there is nothing to equip.
+  await current.click()
+  await page.locator('[data-ring=custom]').click()
+  await expect(page.locator('#message')).toContainText('手繪造物')
+  await expect(current).toHaveText('彩墨')
+  await current.focus()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Enter')
+  await expect(current).toHaveText('潑水')
+  await current.click()
+  await page.mouse.click(12, 150)
+  await expect(ring).toBeHidden()
+  await current.click()
+  await page.locator('[data-ring=more]').click()
+  await expect(page.locator('#tools')).toBeVisible()
 })

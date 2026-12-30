@@ -3,16 +3,23 @@ import type { CameraFrame, Point, Tool } from './types'
 import type { Kind } from './models/projectiles'
 import { GestureEngine } from './gesture'
 import { WaterGesture } from './gesture/water'
+import { PalmMenu } from './gesture/palm'
 import { Tracker } from './tracking'
 import { Throws } from './game/throws'
+import { scenery } from './game/scenery'
+import { PALM, type Sample } from './game/flight'
+import { palmDistance, palmTurn } from './hand/orient'
 import { Feedback } from './game/sound'
 import { Studio } from './render/studio'
 import { solidFromStroke } from './sketch'
 import { Board } from './ui/board'
+import { FlightPath } from './ui/path'
+import { Ring, wheel } from './ui/ring'
 import { Clip } from './ui/recording'
 import { icon } from './ui/icons'
 import { $, buttonLabel, colors, help, modal, shell, showMode, tip, privacy, type Command } from './ui/shell'
 import { photo, preview } from './ui/picture'
+import { recall } from './storage'
 
 shell()
 const dialog = $<HTMLDialogElement>('dialog')
@@ -22,20 +29,26 @@ const sample = $<HTMLImageElement>('sample')
 const board = new Board(pad)
 const gestures = new GestureEngine()
 const water = new WaterGesture()
+const palmMenu = new PalmMenu()
 const sound = new Feedback()
 const menu = $('float')
+const ring = new Ring($('ring'), pickRing, closeRing)
 const cursor = $('hand')
 const cameraStatus = $('live')
 const triggerList = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-tool]'))
 const reticle = $('reticle')
+// Start where this device ended up last time. Smoothing edges is fixed
+// for the lifetime of a canvas, so weak devices go without it.
+const tier = Number(recall('quality')) || 0
 
-if (!canvas.getContext('webgl2', { antialias: true, alpha: true, powerPreference: 'high-performance' })) {
+if (!canvas.getContext('webgl2', { antialias: tier < 2, alpha: true, powerPreference: 'high-performance' })) {
   $('app').innerHTML = '<div id="message">需要 WebGL 2，請開啟硬體加速後重新載入。</div>'
   throw new Error('WebGL2 unavailable')
 }
-const stage = new Studio(canvas, $<HTMLCanvasElement>('backdrop'))
+const stage = new Studio(canvas, $<HTMLCanvasElement>('backdrop'), tier)
 const field = new Throws(stage, (kind) => sound.hit(kind))
 const clip = new Clip(stage, pad)
+const path = new FlightPath($<HTMLCanvasElement>('path'))
 
 type Screen = 'home' | 'starting' | 'demo' | 'camera'
 type Facing = 'user' | 'environment'
@@ -49,8 +62,10 @@ let shotTimer: number | undefined
 let submenu = false
 let hover: HTMLElement | null = null
 let hoverAt = -Infinity
+let thrownAt = -Infinity
 let previous: Point | undefined
 let outward: Point | undefined
+let palmPose: Pick<Sample, 'distance' | 'turn'> = {}
 let pointer:
   { source: number | 'hand'; start: Point; time: number; swipe: boolean; timer?: number } | undefined
 let lastRender = 0
@@ -149,6 +164,56 @@ function closeMenu() {
   $('app').classList.remove('in-menu')
   setHover(null)
 }
+function openRing(at: Point, live: boolean) {
+  if (!['demo', 'camera'].includes(screen) || dialog.open || shotTimer !== undefined || clip.busy) {
+    // Never let the hand steer a wheel that nobody can see.
+    palmMenu.dismiss()
+    return
+  }
+  closeMenu()
+  cancel()
+  setHover(null)
+  ring.show(at, (key) => key === 'custom' && !field.hasModel, live ? '移動手掌，握拳選取' : '')
+  $('app').classList.add('in-ring')
+  sound.open()
+  navigator.vibrate?.(12)
+}
+function closeRing() {
+  palmMenu.dismiss()
+  if ($('ring').hidden) return
+  ring.close()
+  $('app').classList.remove('in-ring')
+}
+function pickRing(slot: number) {
+  const [key] = wheel[slot]
+  closeRing()
+  if (key === 'more') openMenu(false, document.activeElement?.matches(':focus-visible'))
+  else if (key === 'custom' && !field.hasModel) tip('先用「手繪造物」畫一個，這裡就能直接拿')
+  else command(key)
+}
+/** Returns true while the wheel owns the hand. */
+function palmFrame(hand: CameraFrame['hands'][number] | undefined, t: number) {
+  const wheelOpen = palmMenu.open
+  if (ring.open && !wheelOpen) return true
+  const allowed = !pointer && !field.held && menu.hidden && !clip.busy && t - thrownAt > 900
+  const state = palmMenu.update(hand, t, innerWidth, innerHeight, allowed || wheelOpen)
+  if (state.event === 'open') openRing(state.origin, true)
+  else if (state.phase === 'open' && !state.event) ring.steer(state)
+  else if (state.event === 'move') {
+    ring.steer(state)
+    if (state.slot !== null) sound.click()
+  } else if (state.event) {
+    // The fist that made the choice must not grab or scoop anything.
+    gestures.resume(t)
+    ring.close()
+    $('app').classList.remove('in-ring')
+    if (state.event === 'select') pickRing(state.slot!)
+    // Changing tools resets the water gesture, so arm the cooldown last.
+    water.wait(t + 450)
+  } else if (state.phase === 'charging') ring.charge(state.origin, state.progress)
+  else if (!ring.open) ring.close()
+  return wheelOpen || state.phase === 'open'
+}
 function command(key: Command) {
   if (key === 'throw' || key === 'back') {
     openMenu(key === 'throw', document.activeElement?.matches(':focus-visible'))
@@ -182,8 +247,11 @@ function reset() {
   updateActions()
 }
 
+function sampled(p: Point, time: number, palm: number): Sample {
+  return palm ? { ...p, time, palm, outward, ...palmPose } : { ...p, time, palm }
+}
 function grab(p: Point, time: number, palm: number) {
-  field.begin({ ...p, time, palm, outward: palm ? outward : undefined })
+  field.begin(sampled(p, time, palm))
   if (field.kind === 'water') sound.fill()
   else sound.click()
   hint()
@@ -192,6 +260,7 @@ function begin(source: number | 'hand', p: Point, time: number, palm = 0) {
   if (
     pointer ||
     !menu.hidden ||
+    ring.open ||
     dialog.open ||
     shotTimer !== undefined ||
     !['demo', 'camera'].includes(screen)
@@ -227,7 +296,7 @@ function move(source: number | 'hand', p: Point, time: number, palm = 0) {
       }
       grab(start, pointer.time, palm)
     }
-    field.move({ ...p, time, palm, outward: palm ? outward : undefined })
+    field.move(sampled(p, time, palm))
   } else board.drag(p)
 }
 function end(source: number | 'hand', p: Point, time: number) {
@@ -241,6 +310,7 @@ function end(source: number | 'hand', p: Point, time: number) {
   }
   if (mode === 'throw') {
     if (field.release(time)) sound.throw(field.kind)
+    if (source === 'hand') thrownAt = time
     hint()
   } else {
     const outline = board.end(p)
@@ -317,20 +387,26 @@ function fingerFrame(incoming: CameraFrame) {
     gestures.reset()
   }
   frame = incoming
-  const hands = stage.frame(incoming, frozen && !still)
+  const hands = stage.frame(incoming, !!incoming.live || (frozen && !still))
   field.observe(incoming, mode === 'throw' && !dialog.open && !!menu.hidden)
   if (dialog.open || shotTimer !== undefined) {
+    closeRing()
     if (pointer?.source === 'hand') cancel()
     cursor.hidden = true
     setHover(null)
     return
   }
   const t = incoming.timeMs
+  if (palmFrame(hands[0], t)) {
+    cursor.hidden = true
+    previous = undefined
+    return
+  }
   const throwing = mode === 'throw' && menu.hidden
   const scooping = throwing && field.kind === 'water'
   const f = gestures.update(hands, t, innerWidth, innerHeight, throwing && !scooping ? 'throw' : 'tool')
   const p = f.point
-  cursor.hidden = !p || (throwing && (scooping ? !f.pointing || field.held : f.pinched))
+  cursor.hidden = !p || palmMenu.busy || (throwing && (scooping ? !f.pointing || field.held : f.pinched))
   document.body.classList.toggle('tracking', !!p)
   cameraStatus.classList.toggle('found', !!p)
   const status = p
@@ -344,11 +420,19 @@ function fingerFrame(incoming: CameraFrame) {
     : '等待手勢'
   if (cameraStatus.textContent !== status) cameraStatus.textContent = status
   if (scooping && (!pointer || pointer.source === 'hand')) {
+    palmPose = {}
     if (f.action === 'menu') {
       openMenu()
       return
     }
-    const scoop = water.update(hands[0], t, innerWidth, innerHeight, f.pointing)
+    // A spread palm calls the menu. Water needs the fingers together.
+    const scoop = water.update(
+      palmMenu.busy ? undefined : hands[0],
+      t,
+      innerWidth,
+      innerHeight,
+      f.pointing,
+    )
     if (scoop?.action === 'cancel') cancel()
     else if (scoop) {
       setHover(null)
@@ -378,6 +462,23 @@ function fingerFrame(incoming: CameraFrame) {
   }
   if (f.stale) return
   const gripPoint = throwing && f.grip ? f.grip : p
+  // Joints in metres give the distance and rotation even if the palm is
+  // foreshortened. The object sits at the fingertips, not at the wrist.
+  let reach = f.palm
+  palmPose = {}
+  if (hands[0]) {
+    const metres = palmDistance(hands[0], stage.view, incoming.mirrored)
+    const { world } = hands[0]
+    if (metres) {
+      let middle = 0
+      for (let i = 2; i < 63; i += 3) middle += world[i] / 21
+      palmPose = {
+        distance: metres + (world[14] + world[26]) / 2 - middle,
+        turn: palmTurn(hands[0], incoming.mirrored),
+      }
+      reach = (PALM * stage.view.focal) / metres
+    }
+  }
   if (f.pinched && hands[0]) {
     const joint = hands[0].image
     const dx = gripPoint.x - (joint[0] + joint[15]) * 0.5 * innerWidth
@@ -413,11 +514,11 @@ function fingerFrame(incoming: CameraFrame) {
       previous = p
       return
     }
-    begin('hand', mode === 'throw' ? gripPoint : (previous ?? p), t, f.palm)
+    begin('hand', mode === 'throw' ? gripPoint : (previous ?? p), t, reach)
   } else if (f.action === 'up') {
-    if (throwing) move('hand', gripPoint, t, f.palm)
+    if (throwing) move('hand', gripPoint, t, reach)
     end('hand', previous ?? p, t)
-  } else if (hands[0]) move('hand', gripPoint, t, f.palm)
+  } else if (hands[0]) move('hand', gripPoint, t, reach)
   previous = p
 }
 
@@ -434,6 +535,9 @@ function requestRear() {
 function stop() {
   clip.discard()
   closeMenu()
+  closeRing()
+  palmMenu.reset()
+  thrownAt = -Infinity
   cancel()
   tracker?.stop()
   tracker = undefined
@@ -442,10 +546,14 @@ function stop() {
   cancelShot()
   setHover(null)
   previous = outward = undefined
+  palmPose = {}
   document.body.classList.remove('tracking')
   gestures.reset()
   field.clear()
   field.stopTracking()
+  field.motion.stop()
+  field.scenery = undefined
+  path.draw(undefined, 0)
   cursor.hidden = reticle.hidden = true
   $('message').hidden = true
   screen = 'home'
@@ -461,8 +569,11 @@ function cameraReady() {
 }
 async function start(side: Facing) {
   stop()
+  // iOS only asks for motion access during the tap itself.
+  void field.motion.start()
   facing = side
   screen = 'starting'
+  field.prepare()
   $('loading').textContent = side === 'environment' ? '連接後鏡頭中…' : '連接鏡頭中…'
   cameraStatus.classList.remove('found')
   const fail = (error: Error) => {
@@ -501,10 +612,12 @@ async function start(side: Facing) {
       void demo()
     }
   }
-  const session: Tracker = new Tracker(fingerFrame, fail, (video, mirror) => {
+  const session: Tracker = new Tracker(fingerFrame, fail, (source, mirror, time) => {
     if (tracker !== session) return
     if (screen === 'starting') cameraReady()
-    stage.background(video, mirror)
+    if (frozen && !still) return
+    stage.background(source, mirror)
+    if (source instanceof HTMLCanvasElement) field.follow(source, time, mirror)
   })
   tracker = session
   show('throw')
@@ -522,11 +635,15 @@ async function start(side: Facing) {
 async function demo() {
   stop()
   screen = 'demo'
+  field.prepare()
   controls()
   show('throw')
   try {
     await sample.decode()
-    if (screen === 'demo') stage.background(sample)
+    if (screen !== 'demo') return
+    stage.background(sample)
+    const map = await scenery('./jiufen-depth.png')
+    if (screen === 'demo') field.scenery = map
   } catch {
     tip('照片載入失敗，仍可操作手勢工具')
   }
@@ -603,6 +720,11 @@ $('stop').onclick = stop
 $('flip').onclick = () => void start(facing === 'user' ? 'environment' : 'user')
 $('countdown').onclick = cancelShot
 $('reset').onclick = reset
+$('current').onclick = (e) => {
+  openRing({ x: innerWidth / 2, y: innerHeight / 2 }, false)
+  // A click by keyboard has no position.
+  if (!e.detail) ring.focus()
+}
 $('snapshot').onclick = () => command('snap')
 $('close-menu').onclick = closeMenu
 $('close').onclick = () => dialog.close()
@@ -675,9 +797,15 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (clip.busy) clip.stop()
     else if (shotTimer !== undefined) cancelShot()
+    else if (ring.open) closeRing()
     else if (!menu.hidden) submenu ? openMenu(false, true) : closeMenu()
     else if (pointer) cancel()
     else if (mode !== 'throw') show('throw')
+  }
+  if (ring.open && /^(Arrow|Tab)/.test(e.key)) {
+    e.preventDefault()
+    ring.turn(/Left|Up/.test(e.key) || e.shiftKey ? -1 : 1)
+    return
   }
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || (e.key === 'Tab' && !menu.hidden)) {
     e.preventDefault()
@@ -698,7 +826,8 @@ document.addEventListener('keydown', (e) => {
 function render(t: number) {
   if (document.hidden) return
   raf = requestAnimationFrame(render)
-  if (screen === 'home' || t - lastRender < 14) return
+  // Draw at 60 to 90 fps. Displays at 120 Hz skip every second frame.
+  if (screen === 'home' || t - lastRender < 10) return
   const dt = t - lastRender
   lastRender = t
   const active = field.active
@@ -706,18 +835,42 @@ function render(t: number) {
   if (active !== field.active) updateActions()
   reticle.hidden = !mark
   if (mark) {
-    if (reticle.dataset.surface !== field.surface) reticle.dataset.surface = field.surface
-    reticle.style.transform =
-      'translate3d(' + mark.x + 'px,' + mark.y + 'px,0) scale(' + (1 + field.strength * 0.32) + ')'
+    if (reticle.dataset.surface !== mark.surface) reticle.dataset.surface = mark.surface
+    // Lay the marker flat on the surface that will be hit.
+    const k = 1 + field.strength * 0.32
+    const tilt = mark.tilt.map((v) => (v * k).toFixed(4)).join()
+    reticle.style.transform = `matrix(${tilt},${mark.x.toFixed(2)},${mark.y.toFixed(2)})`
   }
+  path.draw(mark, t)
   stage.render(field.held, dt)
   clip.frame(t)
+}
+// Open the page with ?debug to read how this device copes.
+if (new URLSearchParams(location.search).has('debug')) {
+  const panel = document.createElement('pre')
+  panel.id = 'debug'
+  document.body.append(panel)
+  setInterval(() => {
+    const { pace, level } = stage.quality
+    const hand = tracker?.status
+    const { depthMs, mapped, gyro } = field.diagnostics
+    const lines = [
+      `render ${pace ? Math.round(1000 / pace) : '-'} fps  tier ${level}`,
+      `hand ${hand?.inferenceMs.toFixed(0) ?? '-'} ms ${hand?.delegate ?? ''}${hand?.trial ? ' (testing GPU)' : ''}`,
+      `picture ${hand?.live ? 'live' : 'locked to hand'}`,
+      `depth ${depthMs.toFixed(0)} ms ${mapped ? 'ok' : '-'}`,
+      `gyro ${gyro ? 'on' : 'off'}`,
+    ]
+    panel.textContent = lines.join('\n')
+  }, 500)
 }
 function resize() {
   if (clip.busy) clip.stop()
   cancel()
+  closeRing()
   board.resize()
   stage.resize()
+  path.resize()
   updateActions()
 }
 function pause() {

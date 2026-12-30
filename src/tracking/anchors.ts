@@ -1,9 +1,21 @@
-/** Normalized coordinates in the original, uncropped and unmirrored image. */
+import type { Quaternion } from 'three'
+import { Turn, type Sensor } from '../game/space'
+
+/** Normalized coordinates in the original, uncropped and unmirrored image.
+ * A point that left the picture keeps its position outside of 0 to 1. */
 export interface Anchor {
   x: number
   y: number
   scale: number
   confidence: number
+  /** Clockwise roll in the image since acquisition, in radians. */
+  angle?: number
+}
+
+/** Rotation of the camera when a frame was taken. */
+export interface Sight {
+  pose: Quaternion
+  sensor: Sensor
 }
 
 interface Plane {
@@ -41,6 +53,9 @@ interface Track {
   a: number
   b: number
   lastSeen: number
+  /** Camera rotation and position in the image at the last sighting. */
+  pose?: Quaternion
+  seen: { x: number; y: number }
 }
 
 function plane(w: number, h: number): Plane {
@@ -261,7 +276,22 @@ function match(image: Plane, coarse: Plane, f: Feature, px: number, py: number, 
   f.score = Math.min(1, best)
 }
 
-function follow(t: Track, image: Plane, coarse: Plane, timeMs: number) {
+function lose(t: Track) {
+  t.anchor.confidence *= 0.65
+}
+
+function follow(t: Track, image: Plane, coarse: Plane, timeMs: number, sight?: Sight) {
+  // Start from the measured rotation of the phone. It carries the point while
+  // the patch is hidden, blurred or out of the picture. Without a sensor the
+  // last position is kept.
+  if (sight && t.pose) {
+    const moved = new Turn(t.pose, sight.pose, sight.sensor).at(t.seen)
+    t.anchor.x = moved?.x ?? -9
+    t.anchor.y = moved?.y ?? 0.5
+    t.x = t.anchor.x * image.w
+    t.y = t.anchor.y * image.h
+    if (t.x < 0 || t.y < 0 || t.x > image.w || t.y > image.h) return lose(t)
+  }
   const gap = timeMs - t.lastSeen
   const dt = Math.min(75, Math.max(0, gap))
   const radius = gap > 100 ? recoveryRadius : 7
@@ -303,13 +333,9 @@ function follow(t: Track, image: Plane, coarse: Plane, timeMs: number) {
     good[0].weight > 0.79 &&
     Math.hypot(good[0].x - t.x - t.vx * dt, good[0].y - t.y - t.vy * dt) < 2
   const required = gap > 100 ? 0.81 : good.length <= 2 ? 0.78 : 0.68
-  if ((!centre && good.length < 2) || quality < required) {
-    anchor.confidence *= 0.65
-    return
-  }
+  if ((!centre && good.length < 2) || quality < required) return lose(t)
 
   // Weighted least-squares similarity transform, relative to acquisition.
-  // Only scale is exposed, but retaining rotation stabilizes off-centre hits.
   let x = 0,
     y = 0,
     dx = 0,
@@ -337,10 +363,7 @@ function follow(t: Track, image: Plane, coarse: Plane, timeMs: number) {
   const da = dot / regularized,
     db = cross / regularized
   const scale = Math.hypot(t.a + da, t.b + db)
-  if (scale < 0.5 || scale > 2.5 || Math.hypot(da, db) > 0.24) {
-    anchor.confidence *= 0.65
-    return
-  }
+  if (scale < 0.5 || scale > 2.5 || Math.hypot(da, db) > 0.24) return lose(t)
   x -= da * dx - db * dy
   y -= db * dx + da * dy
   const elapsed = Math.max(gap, 12)
@@ -353,7 +376,10 @@ function follow(t: Track, image: Plane, coarse: Plane, timeMs: number) {
   t.lastSeen = timeMs
   anchor.x = Math.max(0, Math.min(1, x / image.w))
   anchor.y = Math.max(0, Math.min(1, y / image.h))
+  t.pose = sight?.pose
+  t.seen = { x: anchor.x, y: anchor.y }
   anchor.scale += (scale - anchor.scale) * 0.45
+  anchor.angle = Math.atan2(t.b, t.a)
   anchor.confidence = quality * Math.min(1, good.length / 3)
 }
 
@@ -361,19 +387,21 @@ export class Anchors {
   private tracks = new Map<Anchor, Track>()
   private source?: HTMLCanvasElement
   private time = 0
+  private sight?: Sight
   private context?: CanvasRenderingContext2D
   private image = plane(0, 0)
   private coarse = plane(0, 0)
 
-  update(source: HTMLCanvasElement, timeMs: number) {
+  update(source: HTMLCanvasElement, timeMs: number, sight?: Sight) {
     if (Math.min(source.width, source.height) < 16) return
     this.source = source
     this.time = timeMs
+    this.sight = sight
     // The immutable, frame-locked source remains available for acquisition.
     // There is no camera readback while the player has no active targets.
     if (!this.tracks.size) return
     this.read()
-    for (const t of this.tracks.values()) follow(t, this.image, this.coarse, timeMs)
+    for (const t of this.tracks.values()) follow(t, this.image, this.coarse, timeMs, sight)
   }
 
   acquire(x: number, y: number): Anchor {
@@ -385,8 +413,9 @@ export class Anchors {
     const u = x * this.image.w,
       v = y * this.image.h
     const features = featuresAt(this.image, this.coarse, u, v)
-    if (features.length < 2) return anchor
-    anchor.confidence = Math.min(1, features.length / 3)
+    if (features.length >= 2) anchor.confidence = Math.min(1, features.length / 3)
+    // A blank wall has nothing to follow, but it still turns with the phone.
+    else if (!this.sight) return anchor
     this.tracks.set(anchor, {
       anchor,
       features,
@@ -397,6 +426,8 @@ export class Anchors {
       a: 1,
       b: 0,
       lastSeen: this.time,
+      pose: this.sight?.pose,
+      seen: { x, y },
     })
     return anchor
   }
@@ -408,6 +439,7 @@ export class Anchors {
   reset() {
     this.tracks.clear()
     this.source = undefined
+    this.sight = undefined
     this.context = undefined
     this.image = plane(0, 0)
     this.coarse = plane(0, 0)

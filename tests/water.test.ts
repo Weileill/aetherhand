@@ -23,6 +23,19 @@ function airborne(water: Fluid) {
 }
 
 describe('scooped water', () => {
+  it('retains the scoop below a downward-facing camera until it reaches the floor', () => {
+    const water = new Fluid()
+    const palm = new Vector3(0, -0.4, 0.18)
+    for (let i = 0; i < 30; i++) water.hold(palm, 0.15, 1, 1 / 60, true)
+    water.release(palm, new Vector3(0, -1.6, -0.05), 0.4, floor)
+    const mass = airborne(water)
+    expect(mass).toBeGreaterThan(0)
+    water.advance(1 / 120)
+    expect(airborne(water)).toBeCloseTo(mass, 6)
+    water.advance(0.7)
+    expect(volume(water.wet)).toBeGreaterThan(0)
+  })
+
   it('leans against palm acceleration and settles after the hand stops', () => {
     const moving = new Fluid(),
       resting = new Fluid()

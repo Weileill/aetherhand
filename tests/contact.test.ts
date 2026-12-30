@@ -1,8 +1,10 @@
+import { Quaternion, Vector3 } from 'three'
 import { expect, test } from 'vitest'
 import { clearSight, resolveContact, sampleDepth } from '../src/game/contact'
 import { projection } from '../src/game/flight'
-import { isGripper } from '../src/tracking/objects'
+import { sensorOf, Turn } from '../src/game/space'
 import { DepthMask } from '../src/render/depth-mask'
+import { isGripper } from '../src/tracking/objects'
 
 const crop = { x: 0, y: 0, w: 400, h: 600 }
 const lens = { view: projection(400, 600, crop), crop, mirror: false }
@@ -44,6 +46,32 @@ test('a masked-out hand is a hole, and front-camera reflection does not reverse 
   )
 })
 
+test('a delayed detection follows the camera turn, including its depth along the new axis', () => {
+  const captured = new Quaternion()
+  const displayed = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), -0.26)
+  const turned = { ...lens, objectView: { captured, displayed } }
+  const ray = new Turn(captured, displayed, sensorOf(lens.view, crop)).at({ x: 0.8, y: 0.325 })!
+  const aim = { x: ray.x * crop.w, y: ray.y * crop.h }
+  const original = resolveContact(shot, from, 0.02, lens, undefined, [person])
+  const moved = resolveContact({ ...shot, aim }, from, 0.02, turned, undefined, [person])
+  expect(moved.surface).toBe('object')
+  expect(moved.aim.x).toBeCloseTo(aim.x)
+  expect(moved.depth).toBeCloseTo(original.depth * ray.k)
+  expect(resolveContact(shot, from, 0.02, turned, undefined, [person]).surface).toBe('estimate')
+})
+
+test('a distant object is out of reach unless the arc crosses a nearer obstacle', () => {
+  const distant = { ...person, y: 0.25, height: 0.15 }
+  const far = scene(() => 8)
+  expect(resolveContact(shot, from, 0.05, lens, undefined, [distant]).surface).toBe('open')
+  expect(resolveContact(shot, from, 0.05, lens, far, [distant]).surface).toBe('open')
+  expect(resolveContact(shot, from, 0.05, lens, far, [person]).surface).toBe('open')
+  const barrier = scene((x) => (x > 0.34 && x < 0.7 ? 1.25 : 8))
+  const stopped = resolveContact(shot, from, 0.05, lens, barrier, [distant])
+  expect(stopped.surface).toBe('depth')
+  expect(stopped.depth).toBeCloseTo(1.25, 1)
+})
+
 test('a horizontal surface and a wall shed water in different directions', () => {
   const low = { ...shot, aim: { x: 210, y: 474 } }
   const floor = scene((_, y) => 0.58 / Math.max(0.13, y - 0.5))
@@ -72,7 +100,7 @@ test('the gripper is excluded from person detection and aiming', () => {
   expect(Math.hypot(clear.x - 200, clear.y - 300)).toBeGreaterThan(60)
 })
 
-test('the occluder never connects foreground to background across a gap', () => {
+test('the occluder keeps holes open and sits slightly behind what was measured', () => {
   const mask = new DepthMask()
   mask.set(
     scene((x) => (x < 0.4 ? 1 : x > 0.5 ? 3 : 0)),
@@ -80,15 +108,14 @@ test('the occluder never connects foreground to background across a gap', () => 
     false,
     lens.view,
   )
-  const geometry = mask.mesh.geometry
-  expect(geometry.drawRange.count).toBeGreaterThan(100)
-  const positions = geometry.getAttribute('position')
-  const faces = geometry.getIndex()!
-  for (let i = 0; i < geometry.drawRange.count; i += 3) {
-    const z = positions.getZ(faces.getX(i))
-    if (z >= 0 || z !== positions.getZ(faces.getX(i + 1)) || z !== positions.getZ(faces.getX(i + 2)))
-      throw Error('invalid depth triangle')
-  }
+  expect(mask.mesh.visible).toBe(true)
+  // Inverse depth. The shader follows the outline between near and far.
+  const { data, width } = mask.mesh.material.uniforms.map.value.image
+  const at = (x: number) => data[Math.floor(x * width)]
+  expect(at(0.45)).toBe(0)
+  expect(1 / at(0.2)).toBeGreaterThan(1.05)
+  expect(1 / at(0.2)).toBeLessThan(1.3)
+  expect(at(0.2) / at(0.8)).toBeCloseTo(3)
   mask.set(undefined, crop, false, lens.view)
   expect(mask.mesh.visible).toBe(false)
 })

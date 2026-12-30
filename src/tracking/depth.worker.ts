@@ -1,7 +1,7 @@
 import { env, InferenceSession, Tensor } from 'onnxruntime-web/wasm'
 import binary from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url'
 import type { DepthJob, DepthMap } from './depth'
-import { clamp } from '../game/flight'
+import { Calibration, Overlap, metres as toMetres } from './scale'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const probe = new OffscreenCanvas(12, 16).getContext('2d', { willReadFrequently: true })!
@@ -9,6 +9,7 @@ let engine: InferenceSession
 let ctx: OffscreenCanvasRenderingContext2D
 let previous: DepthMap | undefined
 let prevGreen: Uint8Array | undefined
+const calibration = new Calibration()
 
 // Paint the silhouette out of the collision buffer. Include the forearm
 // behind the wrist, which otherwise becomes a near obstacle on a flick.
@@ -34,7 +35,19 @@ function mask(hand: Float32Array, w: number, h: number) {
   return ctx.getImageData(0, 0, w, h).data
 }
 
-async function predict({ image, hand, time }: Extract<DepthJob, { image: ImageBitmap }>) {
+// Median of the network output on the back of the hand or the palm.
+function onPalm(raw: Float32Array, hand: Float32Array, w: number, h: number) {
+  const values = []
+  for (const i of [0, 5, 9, 13, 17]) {
+    // Stay inside of the silhouette: halfway towards the middle knuckle.
+    const x = Math.floor(((hand[3 * i] + hand[27] + hand[0]) / 3) * w),
+      y = Math.floor(((hand[3 * i + 1] + hand[28] + hand[1]) / 3) * h)
+    if (x >= 0 && y >= 0 && x < w && y < h && Number.isFinite(raw[y * w + x])) values.push(raw[y * w + x])
+  }
+  return values.length < 3 ? 0 : values.sort((a, b) => a - b)[values.length >> 1]
+}
+
+async function predict({ image, hand, metres, time }: Extract<DepthJob, { image: ImageBitmap }>) {
   const { width: w, height: h } = image
   if (!ctx || ctx.canvas.width !== w || ctx.canvas.height !== h) {
     ctx = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true })!
@@ -57,29 +70,33 @@ async function predict({ image, hand, time }: Extract<DepthJob, { image: ImageBi
   const input = new Tensor('float32', rgb, [1, 3, h, w])
   const outputs = await engine.run({ pixel_values: input })
   const raw = outputs.predicted_depth.data as Float32Array
-  // Relative inverse depth has an arbitrary scale and shift. Map robust
-  // scene percentiles to playable distances, excluding the holding hand.
   const distribution = []
   for (let i = 0; i < count; i += 5)
     if (!ignore?.[i * 4 + 3] && Number.isFinite(raw[i])) distribution.push(raw[i])
   distribution.sort((a, b) => a - b)
-  const far = distribution[Math.floor(0.04 * distribution.length)]
-  const range = distribution[Math.floor(0.968 * distribution.length)] - far
   const distance = new Float32Array(count)
   const green = new Uint8Array(count)
-  const old = previous && time - previous.time < 1200 ? previous.distance : undefined
-  if (range > 0.18 && distribution.length > count * 0.03) {
-    for (let i = 0; i < count; i++) {
-      if (ignore?.[i * 4 + 3] || !Number.isFinite(raw[i])) continue
-      green[i] = rgba[4 * i + 1]
-      const disparity = clamp((raw[i] - far) / range, 0, 1.25)
-      const d = 1 / (0.215 + 0.99 * disparity)
-      const before = old?.[i]
-      // Only mix similar depths at photometrically stable pixels.
-      distance[i] =
-        before && Math.abs(before - d) < 0.3 * d && Math.abs(prevGreen![i] - green[i]) < 15
-          ? 0.38 * before + 0.62 * d
-          : d
+  for (let i = 0; i < count; i++) green[i] = rgba[4 * i + 1]
+  const old = previous && time - previous.time < 4500 ? previous.distance : undefined
+  const steady = (i: number) => old && old[i] && Math.abs(prevGreen![i] - green[i]) < 15
+  if (distribution.length > count * 0.03) {
+    const overlap = new Overlap()
+    if (old)
+      for (let i = 0; i < count; i += 3)
+        if (!ignore?.[i * 4 + 3] && Number.isFinite(raw[i]) && steady(i)) overlap.add(raw[i], 1 / old[i])
+    const palm = hand && metres ? onPalm(raw, hand, w, h) : 0
+    const fit = calibration.next(
+      distribution[Math.floor(0.968 * distribution.length)],
+      overlap.fit(count * 0.09),
+      palm ? { raw: palm, metres: metres! } : undefined,
+    )
+    if (fit) {
+      for (let i = 0; i < count; i++) {
+        if (ignore?.[i * 4 + 3] || !Number.isFinite(raw[i])) continue
+        const d = toMetres(raw[i], fit)
+        // Only mix similar depths at photometrically stable pixels.
+        distance[i] = steady(i) && Math.abs(old![i] - d) < 0.3 * d ? 0.38 * old![i] + 0.62 * d : d
+      }
     }
   }
   input.dispose()

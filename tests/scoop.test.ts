@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest'
+import { PalmMenu } from '../src/gesture/palm'
 import { WaterGesture } from '../src/gesture/water'
 import type { RawHand } from '../src/types'
 
@@ -28,8 +29,11 @@ test.each(['left', 'right'] as const)(
   (side) => {
     const detector = new WaterGesture()
     const pose = palm(-0.35, 1.65, side)
-    const update = (t: number, h: RawHand | undefined = pose) =>
-      detector.update(h, t, 600, 600, false)?.action
+    const wheel = new PalmMenu()
+    const update = (t: number, h: RawHand | undefined = pose) => {
+      expect(wheel.update(h, t, 600, 600, true).phase).toBe('idle')
+      return detector.update(h, t, 600, 600, false)?.action
+    }
     expect(update(0)).toBeUndefined()
     expect(update(90)).toBe('fill')
     expect(update(180)).toBe('carry')

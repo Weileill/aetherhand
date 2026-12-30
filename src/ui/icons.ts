@@ -7,6 +7,7 @@ const data = {
   ink: '<path d="M12 2Q5 10 5 14a7 7 0 1 0 14 0q0-4-7-12ZM9 15q.5 2 2 2"/>',
   swirl:
     '<path d="M6 15h12a3 3 0 0 1 0 6H6a3 3 0 0 1 0-6Zm2 0a3 3 0 0 1 0-6h8a3 3 0 0 1 0 6m-1-6q1-5-6-7 2 3 0 4-2 1-1 3"/>',
+  more: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/></g>',
   back: '<path d="m10 5-7 7 7 7M3 12h18"/>',
   play: '<path d="m7 4 12 8-12 8Z"/>',
   pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',

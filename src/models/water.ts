@@ -9,6 +9,7 @@ import {
   Matrix4,
   Mesh,
   Object3D,
+  Quaternion,
   ShaderMaterial,
   SphereGeometry,
   SRGBColorSpace,
@@ -19,6 +20,7 @@ import { Fluid, SPENT, type Runoff } from './fluid'
 
 const vertex = `
   varying vec3 vNormal;
+  varying vec3 vAcross;
   varying vec3 vView;
   varying vec3 vLocal;
   varying vec4 vClip;
@@ -42,6 +44,7 @@ const vertex = `
     #endif
     vLocal=p.xyz;
     vNormal=normalize(normalMatrix*n);
+    vAcross=normalMatrix[0];
     vec4 view=modelViewMatrix*p;
     vView=-view.xyz;
     gl_Position=vClip=projectionMatrix*view;
@@ -56,6 +59,7 @@ const vertex = `
 // colors of the same room. The shader returns display RGB to the alpha pass.
 const fragment = `
   varying vec3 vNormal;
+  varying vec3 vAcross;
   varying vec3 vView;
   varying vec3 vLocal;
   varying vec4 vClip;
@@ -66,6 +70,7 @@ const fragment = `
   uniform float clock;
   uniform float fade;
   uniform float floorFilm;
+  uniform float downhill;
   uniform float tension;
   vec3 frame(vec2 uv){
     vec3 c=texture2D(background,clamp(uv,0.001,0.999)).rgb;
@@ -73,12 +78,25 @@ const fragment = `
   }
   void main(){
     float mask=1.;
+    float film=0., lip=0., slope=0.;
     if(floorFilm>.5){
-      mask=smoothstep(0.000072,0.00039,vDepth);
+      // Thin remnants cling in smaller channels than the runoff grid can
+      // resolve. Keep their breakup fixed to the wall as the camera turns.
+      vec2 st=vLocal.xy*vec2(121.,mix(112.,36.,downhill));
+      float a=st.x+1.32*sin(st.y*.64+st.x*.29);
+      float b=st.x*1.68-st.y*.71+.88*sin(st.x*.82+st.y*.92);
+      float drain=smoothstep(.1,1.2,clock)*downhill;
+      float capillary=(.000055+.00015*drain)*(.57*sin(a)+.43*sin(b));
+      float depth=vDepth-capillary-.00020*drain;
+      float aa=clamp(.75*fwidth(depth),.000032,.00025);
+      mask=smoothstep(.00018-aa,.00018+aa,depth);
       if(mask<.01)discard;
+      film=smoothstep(.00019,.00095,depth);
+      lip=1.-smoothstep(.00018,.00037+aa,depth);
+      slope=(.57*cos(a)+.72*cos(b))*lip*(.09+.23*drain);
     }
     vec3 eye=normalize(vView);
-    vec3 n=normalize(vNormal);
+    vec3 n=normalize(vNormal+vAcross*slope);
     vec3 c=vLocal*91.;
     float r1=sin(c.x*1.31+c.z*0.89+clock*5.4+sin(c.y));
     float r2=sin(c.x*.62-c.y*1.33-c.z*.55-clock*7.7+sin(c.x*.42));
@@ -90,7 +108,7 @@ const fragment = `
     vec2 uv=.5+.5*vClip.xy/vClip.w*vCrop;
     vec3 ray=refract(-eye,n,1./1.333);
     vec2 offset=(ray+eye).xy*vCrop * clamp((.037+2.1*vDepth)/vClip.w,.018,.218);
-    if(floorFilm>.5) offset*=2.35;
+    if(floorFilm>.5) offset*=1.45+2.6*lip+.82*film;
     vec3 transmitted=frame(uv+offset);
     vec3 mirror=reflect(-eye,n);
     vec3 reflected=frame(uv*.53+.235+mirror.xy*.36);
@@ -98,18 +116,27 @@ const fragment = `
     float light=pow(max(dot(mirror,normalize(vec3(-.4,.8,.5))),0.),48.);
     light+=.58*pow(max(dot(mirror,normalize(vec3(.58,.52,-.60))),0.),28.);
     float strip=pow(max(0.,1.-abs(mirror.y-.26)),22.)*smoothstep(-.5,.25,-mirror.x);
-    vec3 color=mix(transmitted*vec3(.55,.86,1.),vec3(.12,.60,.79),.08+.16*amount);
-    color=mix(color,mix(reflected,sky,.64),.14+.63*rim);
     float glint=pow(max(0.,1.-abs(mirror.x+.58+.06*r2)),41.)*smoothstep(.04,.54,mirror.z);
-    color+=vec3(.87,.98,1.)*(1.49*light+.71*strip+.47*rim+.51*glint);
-    color+=vec3(.02,.052,.066)*(.55+r1*.22+r2*.23);
-    float alpha=mix(.81,.99,rim);
+    vec3 color;
+    float alpha;
     if(floorFilm>.5){
-      float film=smoothstep(.00017,.00073,vDepth);
-      float edge=(1.-smoothstep(.00028,.00074,vDepth))*smoothstep(.00017,.0004,vDepth);
-      color=mix(frame(uv)*vec3(.68,.78,.82),color,film);
-      color+=vec3(.55,.78,.86)*(.28*edge+.27*rim);
-      alpha=.31+.55*film+.21*edge;
+      // Light passes through a fraction of a millimetre of water. Preserve
+      // the underlying surface and concentrate reflections on curved edges.
+      float bend=smoothstep(.04,.45,length(mirror.xy));
+      float sheen=.025+.5*rim+.12*bend;
+      vec3 wet=transmitted*mix(vec3(.94,.96,.97),vec3(.93,.98,1.),film);
+      color=mix(wet,mix(reflected,sky,.26),sheen);
+      float highlight=1.08*light+.57*strip+.55*glint;
+      float arc=smoothstep(-.08,.44,dot(mirror.xy,vec2(-.52,.85)));
+      color*=1.-.26*lip*(1.-arc);
+      color+=vec3(.85,.97,1.)*(.35*lip*arc+.38*rim+highlight*(.29+.71*bend));
+      alpha=.56+.34*film+.11*lip;
+    }else{
+      color=mix(transmitted*vec3(.55,.86,1.),vec3(.12,.60,.79),.08+.16*amount);
+      color=mix(color,mix(reflected,sky,.64),.14+.63*rim);
+      color+=vec3(.87,.98,1.)*(1.49*light+.71*strip+.47*rim+.51*glint);
+      color+=vec3(.02,.052,.066)*(.55+r1*.22+r2*.23);
+      alpha=mix(.81,.99,rim);
     }
     gl_FragColor=vec4(color,mask*alpha*fade);
   }
@@ -128,6 +155,7 @@ function optics(frame: Texture, film = false) {
       clock: { value: 0 },
       fade: { value: 1 },
       floorFilm: { value: film ? 1 : 0 },
+      downhill: { value: 0 },
       tension: { value: 0.043 },
     },
   })
@@ -137,6 +165,11 @@ function optics(frame: Texture, film = false) {
 
 const attribute = (count: number, dimension: number) =>
   new BufferAttribute(new Float32Array(count * dimension), dimension).setUsage(DynamicDrawUsage)
+
+const noise = (n: number) => {
+  const x = Math.sin(n * 127.1 + 11.7) * 43758.5453
+  return x - Math.floor(x)
+}
 
 class Film {
   readonly geometry = new BufferGeometry()
@@ -271,7 +304,8 @@ class FilmOnPlane extends Film {
     const u = this.mesh.material.uniforms
     u.clock.value = time
     u.fade.value = fade
-    u.tension.value = 0.043 + 0.071 * Math.exp(-3 * time)
+    u.tension.value = 0.015 + 0.099 * Math.exp(-2 * time)
+    u.downhill.value = Math.max(0, wet.up.y)
   }
 }
 
@@ -325,11 +359,20 @@ export class Water {
   private readonly transform = new Object3D()
   private readonly work = new Vector3()
   private readonly cross = new Vector3()
+  private readonly drop = new Vector3()
+  /** When a parcel lost its last neighbor. */
+  private readonly loose = new Float32Array(this.fluid.nodes.length).fill(Infinity)
   private readonly area = new Float32Array(this.fluid.nodes.length)
   private readonly normals = this.fluid.nodes.map(() => new Vector3())
   private used = 0
   private duration = 0
   private clock = 0
+  private solid = true
+  // The simulation runs in a frame whose Y axis is vertical in the room.
+  private readonly upright = new Quaternion()
+  private readonly inverse = new Quaternion()
+  private readonly local = new Vector3()
+  private readonly aim = new Vector3()
   constructor(background: Texture) {
     const f = this.fluid
     this.pool = new FilmOnPlane(f.wet, background)
@@ -339,7 +382,7 @@ export class Water {
     this.beads = new InstancedMesh(
       new SphereGeometry(1, 8, 6),
       optics(background),
-      f.nodes.length + f.links.length,
+      f.nodes.length * 4 + f.links.length,
     )
     this.beads.instanceMatrix.setUsage(DynamicDrawUsage)
     this.beads.count = 0
@@ -350,10 +393,15 @@ export class Water {
     this.root.add(this.space)
   }
 
-  hold(p: Vector3, diameter: number, fill: number, dt: number, onPalm = false) {
+  hold(at: Vector3, diameter: number, fill: number, dt: number, onPalm = false, up?: Vector3) {
+    if (up) this.upright.setFromUnitVectors(vertical, up)
+    else this.upright.identity()
+    this.root.quaternion.copy(this.upright)
+    this.inverse.copy(this.upright).invert()
+    const p = this.local.copy(at).applyQuaternion(this.inverse)
     this.space.visible = fill > 0.001
     this.clock += dt
-    this.fluid.hold(p, diameter, fill, dt)
+    this.fluid.hold(p, diameter, fill, dt, !!up)
     this.palm.set(this.fluid, this.clock)
     this.light.visible = onPalm
     if (onPalm) {
@@ -384,14 +432,22 @@ export class Water {
     this.beads.instanceMatrix.needsUpdate = true
   }
 
-  release(p: Vector3, target: Vector3, duration: number, normal: Vector3) {
+  release(p: Vector3, target: Vector3, duration: number, normal: Vector3, solid = true) {
+    const local = (v: Vector3) => v.clone().applyQuaternion(this.inverse)
     this.light.visible = false
+    this.solid = solid
     this.duration = Math.max(0.1, duration)
-    if (this.space.visible) this.fluid.release(p, target, this.duration, normal)
+    this.loose.fill(Infinity)
+    if (this.space.visible)
+      this.fluid.release(local(p), local(target), this.duration, local(normal), solid)
   }
 
-  flight(age: number, target: Vector3) {
+  /** `turn` is the rotation of the scene on screen since the release. */
+  flight(age: number, at: Vector3, turn?: Quaternion) {
     if (!this.space.visible) return
+    this.root.quaternion.copy(this.upright)
+    if (turn) this.root.quaternion.premultiply(turn)
+    const target = this.aim.copy(at).applyQuaternion(this.inverse.copy(this.root.quaternion).invert())
     const f = this.fluid
     f.advance(age)
     // Optical tracking moves the entire local reference frame, rather than
@@ -410,12 +466,32 @@ export class Water {
     this.beads.setMatrixAt(this.used++, d.matrix)
   }
 
+  // One parcel breaks up into drops of different sizes that drift apart.
+  // Equal drops in rows would give away where the sheet used to be.
+  private shatter(i: number, age: number) {
+    const q = this.fluid.nodes[i]
+    this.loose[i] = Math.min(this.loose[i], age)
+    const time = age - this.loose[i]
+    const whole = Math.cbrt((3 * q.mass) / (4000 * Math.PI))
+    const speed = q.speed.length()
+    for (let j = 0; j < 4; j++) {
+      const seed = i * 4 + j
+      const radius = whole * [0.8, 0.62, 0.46, 0.3][j] * (0.7 + 0.6 * noise(seed))
+      const drift = (0.09 + 0.55 * noise(seed + 0.3) ** 2) * time
+      this.drop
+        .set(noise(seed + 0.1) - 0.5, noise(seed + 0.5) - 0.5, noise(seed + 0.7) - 0.5)
+        .multiplyScalar(2 * drift)
+        .add(q)
+      this.stretch(this.drop, this.work.copy(q.speed), radius, radius * (1 + Math.min(1.3, speed * 0.16)))
+    }
+  }
+
   private draw(age: number) {
     this.palm.mesh.visible = false
     const f = this.fluid,
       n = f.nodes.length
     const { index, geometry, point, depth, mesh } = this.sheet
-    const fade = 1 - friction((age - this.duration - 4.95) / 0.95)
+    const fade = 1 - friction((age - this.duration - (this.solid ? 4.95 : 0.4)) / 0.95)
     this.pool.set(f.wet, Math.max(0, age - this.duration), fade)
     if (age > this.duration + 1.4) {
       mesh.visible = this.beads.visible = false
@@ -466,15 +542,10 @@ export class Water {
       const q = f.nodes[i]
       if (q.phase === SPENT) continue
       if (!q.faces) {
-        const radius = Math.cbrt((3 * q.mass) / (4000 * Math.PI))
-        this.stretch(
-          q,
-          this.work.copy(q.speed),
-          radius,
-          radius * (1 + Math.min(1.5, q.speed.length() * 0.18)),
-        )
+        this.shatter(i, age)
         continue
       }
+      this.loose[i] = Infinity
       // The sheet becomes thinner as neighboring parcels move apart.
       const fromHand = Math.max(0, 1 - age / 0.083)
       const normal = this.normals[i].normalize().lerp(f.palmNormal, fromHand).normalize()
@@ -496,10 +567,13 @@ export class Water {
       if (a.phase !== b.phase || a.phase === SPENT) continue
       const direction = this.work.subVectors(a, b)
       const distance = direction.length()
+      // A cylinder longer than its circumference is unstable and pinches
+      // off. Drawing it on as a thread would show the simulation grid.
       const width = Math.min(
         0.0058,
         Math.sqrt(((a.mass + b.mass) * 0.15) / (1000 * Math.PI * Math.max(0.002, distance))),
       )
+      if (distance > width * (5 + 4 * noise(l.a * 7 + l.b))) continue
       this.stretch(this.cross.lerpVectors(a, b, 0.5), direction, width, distance * 0.56 + width * 0.55)
     }
     index.array.fill(0, k)

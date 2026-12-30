@@ -34,6 +34,11 @@ export class FrameRing<T> {
     return this.inFlight
   }
 
+  /** The worker was terminated. Keep the current display slot protected. */
+  discard() {
+    this.inFlight = undefined
+  }
+
   finish(frameId: number) {
     if (this.inFlight?.frameId !== frameId) return
     this.displayed = this.inFlight

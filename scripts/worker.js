@@ -2,7 +2,15 @@ const root = self.registration.scope
 const prefix = 'aetherhand:' + new URL(root).pathname + ':'
 const current = prefix + manifest.version
 const url = (name) => new URL(name, root).href
-const spatial = new Set(manifest.spatial.map(url))
+// On the first miss for a new hash, revalidate the stable URL with the
+// server. Otherwise the HTTP cache can supply a previous model version.
+// Models and runtimes are stored by content. An update of the app itself
+// must not make a phone download tens of megabytes again.
+const stores = new Map(
+  Object.entries(manifest.hashes).map(([name, hash]) => [url(name), prefix + 'file:' + hash]),
+)
+const storeOf = (path) => caches.open(stores.get(path) ?? current)
+const kept = new Set([current, ...stores.values()])
 const resources = new Set([...manifest.shell, ...manifest.tracking, ...manifest.spatial].map(url))
 
 self.addEventListener('install', (e) => {
@@ -19,7 +27,7 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     (async () => {
       for (const name of await caches.keys()) {
-        if (name.startsWith(prefix) && name !== current) await caches.delete(name)
+        if (name.startsWith(prefix) && !kept.has(name)) await caches.delete(name)
       }
       await self.clients.claim()
     })(),
@@ -30,12 +38,10 @@ self.addEventListener('message', (e) => {
   if (e.data !== 'cache-tracking') return
   e.waitUntil(
     (async () => {
-      const cache = await caches.open(current)
-      const missing = []
-      for (const path of manifest.tracking) {
-        if (!(await cache.match(url(path)))) missing.push(url(path))
+      for (const path of manifest.tracking.map(url)) {
+        const cache = await storeOf(path)
+        if (!(await cache.match(path))) await cache.add(new Request(path, { cache: 'no-cache' }))
       }
-      if (missing.length) await cache.addAll(missing)
     })().catch(() => e.source?.postMessage('offline-unavailable')),
   )
 })
@@ -48,13 +54,14 @@ self.addEventListener('fetch', (e) => {
   if (!resources.has(path)) return
   e.respondWith(
     (async () => {
-      const cache = await caches.open(current)
+      const cache = await storeOf(path)
       const hit = await cache.match(path)
       if (hit) return hit
-      const response = await fetch(e.request)
-      // Store optional inference files on demand, without delaying camera
-      // start or making hand tracking depend on the larger depth download.
-      if (response.ok && spatial.has(path)) {
+      if (!stores.has(path)) return fetch(e.request)
+      const response = await fetch(e.request, { cache: 'no-cache' })
+      // Only cache inference files on demand. Most are already stored by
+      // the time the first successful hand detection requests offline use.
+      if (response.ok && response.status !== 206) {
         e.waitUntil(cache.put(path, response.clone()).catch(() => {}))
       }
       return response

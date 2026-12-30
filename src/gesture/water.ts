@@ -66,6 +66,11 @@ export class WaterGesture {
     this.turnedAt = Infinity
     this.center = undefined
   }
+  /** Ignore the hand for a moment, after it used another control. */
+  wait(until: number) {
+    this.reset()
+    this.cooldown = until
+  }
   update(
     hand: RawHand | undefined,
     time: number,

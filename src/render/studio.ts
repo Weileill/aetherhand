@@ -1,5 +1,4 @@
 import {
-  Color,
   DirectionalLight,
   Group,
   HemisphereLight,
@@ -8,16 +7,19 @@ import {
   NeutralToneMapping,
   Object3D,
   PerspectiveCamera,
-  PMREMGenerator,
   Scene,
   Texture,
+  Vector3,
   WebGLRenderer,
 } from 'three'
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { cover, project, type Rect } from './layout'
 import { HandMask } from './occlusion'
 import { DepthMask } from './depth-mask'
-import { projection, clamp, type View } from '../game/flight'
+import { Ambient } from './ambient'
+import { Glow } from './glow'
+import { Quality } from './quality'
+import { remember } from '../storage'
+import { projection, type View } from '../game/flight'
 import type { CameraFrame, RawHand } from '../types'
 
 export function dispose(object: Object3D) {
@@ -50,26 +52,35 @@ export class Studio {
   private scene = new Scene()
   private camera = new PerspectiveCamera(48, 1, 0.025, 18)
   private hand = new HandMask()
-  private key = new DirectionalLight(0xfff6ec, 2)
-  private hemi = new HemisphereLight(0xf2f7ff, 0xd7cfc9, 1.5)
+  private key = new DirectionalLight(0xffffff, 2)
+  private rim = new DirectionalLight(0xffffff, 0.6)
+  private hemi = new HemisphereLight(0xffffff, 0xffffff, 0.3)
   private raw: CanvasRenderingContext2D
-  private probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+  private ambient: Ambient
+  private glow = new Glow()
   private lastProbe = -Infinity
+  private reflected = -Infinity
+  private readonly warmed = new Map<string, Object3D>()
+  readonly blank = new Texture()
+  readonly quality: Quality
   private filled = false
   private skin?: RawHand
   private fullRatio = 1
-  private slow = 0
-  private limited = false
   readonly props = new Group()
   readonly grasp = new Group()
   readonly depthMask = new DepthMask()
+  /** Opposite of gravity and direction of the main light, in scene axes. */
+  readonly up = new Vector3(0, 1, 0)
+  readonly light = new Vector3(-0.4, 0.82, 0.4)
   crop!: Rect
   view!: View
   mirror = false
   constructor(
     readonly canvas: HTMLCanvasElement,
     readonly backdrop: HTMLCanvasElement,
+    tier: number,
   ) {
+    this.quality = new Quality(tier)
     this.raw = backdrop.getContext('2d', { alpha: false })!
     this.renderer = new WebGLRenderer({
       canvas,
@@ -79,18 +90,18 @@ export class Studio {
     })
     this.renderer.setClearColor(0, 0)
     this.renderer.toneMapping = NeutralToneMapping
-    const room = new RoomEnvironment()
-    const pmrem = new PMREMGenerator(this.renderer)
-    this.scene.environment = pmrem.fromScene(room, 0.055).texture
-    this.scene.environmentIntensity = 0.5
-    room.dispose()
-    pmrem.dispose()
-    this.key.position.set(-3, 6, 4)
-    const edge = new DirectionalLight(0xc8dcff, 1.1)
-    edge.position.set(3, 3, -5)
-    this.scene.add(this.props, this.grasp, this.depthMask.mesh, this.hand.mesh, this.key, this.hemi, edge)
-    this.probe.canvas.width = 12
-    this.probe.canvas.height = 8
+    this.ambient = new Ambient(this.renderer)
+    this.scene.environment = this.ambient.reflect(this.up, 1)
+    this.rim.position.set(3, 3, -5)
+    this.scene.add(
+      this.props,
+      this.grasp,
+      this.depthMask.mesh,
+      this.hand.mesh,
+      this.key,
+      this.hemi,
+      this.rim,
+    )
     this.resize()
   }
   resize() {
@@ -108,33 +119,31 @@ export class Studio {
     this.filled = false
   }
   private ratio() {
-    return this.limited
-      ? Math.min(this.fullRatio, Math.sqrt(710000 / (this.view.width * this.view.height)))
-      : this.fullRatio
+    const share = [1, 0.64, 0.4, 0.25][this.quality.level]
+    return Math.max(Math.min(this.fullRatio, 0.8), this.fullRatio * Math.sqrt(share))
   }
-  private adaptLight() {
-    const p = this.probe
-    p.drawImage(this.backdrop, 0, 0, 12, 8)
-    const data = p.getImageData(0, 0, 12, 8).data
-    let r = 0,
-      g = 0,
-      b = 0,
-      light = 0,
-      centroid = 0
-    for (let i = 0; i < data.length; i += 4) {
-      r += data[i]
-      g += data[i + 1]
-      b += data[i + 2]
-      const y = (data[i] + 2 * data[i + 1] + data[i + 2]) / 1020
-      light += y * y
-      centroid += y * y * (((i / 4) % 12) - 5.5)
-    }
-    const mean = (r + g + b) / 3 + 1
-    const channel = (v: number) => clamp(0.6 + (0.4 * v) / mean, 0.65, 1.22)
-    this.key.color.lerp(new Color(channel(r), channel(g), channel(b)), 0.28)
-    this.key.position.x += 0.18 * (clamp((centroid / (light + 0.01)) * 4, -7, 7) - this.key.position.x)
-    this.hemi.intensity += 0.22 * (0.72 + mean / 15000 - this.hemi.intensity)
-    this.scene.environmentIntensity = 0.25 + mean / 48000
+  private adaptLight(now: number) {
+    const { ambient, up, light, quality } = this
+    const { gain, level } = ambient.measure(this.backdrop, up, light)
+    this.key.color.copy(ambient.key)
+    this.key.position.copy(light)
+    this.key.intensity = 0.9 + 3.2 * level
+    this.rim.color.copy(ambient.mean).multiplyScalar(1 / Math.max(0.05, level))
+    this.rim.intensity = 0.25 + 1.4 * level
+    this.hemi.color.copy(this.rim.color)
+    this.hemi.groundColor.copy(this.rim.color).multiplyScalar(0.6)
+    this.hemi.intensity = 0.2 + 0.7 * level
+    if (now - this.reflected < (quality.level > 1 ? 8000 : 2000)) return
+    this.reflected = now
+    ambient.reflect(up, gain)
+  }
+  /** Compile the materials of an object ahead of time. The object itself is
+   * kept, as programs are deleted together with their last material. */
+  warm(name: string, create: () => Object3D) {
+    if (this.warmed.has(name)) return
+    const object = create()
+    this.warmed.set(name, object)
+    this.renderer.compileAsync(object, this.camera, this.scene).catch(() => {})
   }
   background(source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement, mirror = false) {
     const w =
@@ -161,7 +170,7 @@ export class Studio {
     const now = performance.now()
     if (now - this.lastProbe > 280) {
       this.lastProbe = now
-      this.adaptLight()
+      this.adaptLight(now)
     }
   }
   frame(frame: CameraFrame, frozen: boolean) {
@@ -173,6 +182,8 @@ export class Studio {
     return hands
   }
   clear() {
+    this.lastProbe = this.reflected = -Infinity
+    this.ambient.reset()
     this.skin = undefined
     this.raw.setTransform(1, 0, 0, 1, 0, 0)
     this.raw.fillStyle = '#080f14'
@@ -185,13 +196,9 @@ export class Studio {
       this.filled = false
       return
     }
-    if (dt) {
-      this.slow = dt > 45 ? Math.max(0, this.slow) + 1 : dt < 21 ? Math.min(0, this.slow) - 1 : 0
-      if ((!this.limited && this.slow > 6) || (this.limited && this.slow < -240)) {
-        this.limited = !this.limited
-        this.slow = 0
-        this.renderer.setPixelRatio(this.ratio())
-      }
+    if (dt && this.quality.sample(dt)) {
+      remember('quality', String(this.quality.level))
+      this.renderer.setPixelRatio(this.ratio())
     }
     // A held object sits in front of the palm, while older splashes
     // stay behind the whole hand. Only run two passes if both exist.
@@ -217,6 +224,7 @@ export class Studio {
       this.props.visible = true
       mask.visible = visible
     }
+    if (!this.quality.level) this.glow.apply(this.renderer)
     this.filled = true
   }
   composite(c: CanvasRenderingContext2D, ink: HTMLCanvasElement) {

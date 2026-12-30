@@ -1,5 +1,8 @@
+import type { Quaternion } from 'three'
 import { copyFrame } from '../camera/frames'
+import { Turn } from '../game/space'
 import type { RawHand } from '../types'
+import type { Sight } from './anchors'
 
 // All maps stay in sensor coordinates, before front-camera reflection and cover crop.
 // A zero is a hole (own hand, invalid depth), never a solid at the camera.
@@ -9,8 +12,21 @@ export interface DepthMap {
   distance: Float32Array
   luma: Uint8Array
   time: number
+  /** Where a point of the current frame lies in this older map. */
+  warp?: Turn
 }
-export type DepthJob = { base: string } | { image: ImageBitmap; hand?: Float32Array; time: number }
+export type DepthJob =
+  { base: string } | { image: ImageBitmap; hand?: Float32Array; metres?: number; time: number }
+
+export interface View {
+  hand?: RawHand
+  /** Measured distance of that hand, which fixes the scale of the map. */
+  metres?: number
+  aiming?: boolean
+  sight?: Sight
+}
+
+const sizes = [280, 224, 168]
 
 // No queue. Inference runs independently of the 30 Hz hands and the renderer.
 export class DepthCamera {
@@ -20,73 +36,104 @@ export class DepthCamera {
   private busy = false
   private disabled = false
   private latest?: DepthMap
-  private next = 0
+  private taken?: Quaternion
+  /** Camera rotation when the latest map was photographed. */
+  pose?: Quaternion
+  private sent = -Infinity
+  private rest = 0
   private lastCheck = 0
-  private longSide = 280
+  private size = 0
   private fresh = false
+  elapsed = 0
 
   get map() {
     return this.fresh ? this.latest : undefined
   }
 
-  observe(source: HTMLCanvasElement, time: number, hand?: RawHand, aiming = false) {
+  /** Match the displayed frame, even if hand inference is several frames behind. */
+  align(source: HTMLCanvasElement, time: number, sight?: Sight) {
+    if (!this.latest) return
+    try {
+      this.inspect(source, time, sight)
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  private inspect(source: HTMLCanvasElement, time: number, sight?: Sight) {
+    const map = this.latest
+    if (!map) return
+    if (sight && this.pose) {
+      // The measured rotation moves the old map into the new picture.
+      map.warp = new Turn(sight.pose, this.pose, sight.sensor)
+      this.fresh = time - map.time < 4000 && sight.pose.angleTo(this.pose) < 0.6
+      return
+    }
+    map.warp = undefined
+    if (time - map.time > Math.max(1250, Math.min(3200, this.elapsed * 2.4 + 500))) this.fresh = false
+    else if (time - this.lastCheck >= 100) {
+      // Reject an old scan after a pan or cut. Ignore the gripper moving
+      // across a small area of an otherwise stable background.
+      this.lastCheck = time
+      this.guard ??= new OffscreenCanvas(12, 16).getContext('2d', { willReadFrequently: true })!
+      this.guard.drawImage(source, 0, 0, 12, 16)
+      const data = this.guard.getImageData(0, 0, 12, 16).data
+      let changed = 0
+      for (let i = 0; i < map.luma.length; i++) if (Math.abs(map.luma[i] - data[i * 4 + 1]) > 32) changed++
+      this.fresh = changed < map.luma.length * 0.41
+    }
+  }
+
+  observe(source: HTMLCanvasElement, time: number, { hand, metres, aiming, sight }: View = {}) {
     if (this.disabled) return
     try {
-      const map = this.latest
-      if (!map || time - map.time > 1250) this.fresh = false
-      else if (time - this.lastCheck >= 100) {
-        // Reject an old scan after a pan or cut. Ignore the gripper moving
-        // across a small area of an otherwise stable background.
-        this.lastCheck = time
-        this.guard ??= new OffscreenCanvas(12, 16).getContext('2d', { willReadFrequently: true })!
-        this.guard.drawImage(source, 0, 0, 12, 16)
-        const data = this.guard.getImageData(0, 0, 12, 16).data
-        let changed = 0
-        for (let i = 0; i < map.luma.length; i++) if (Math.abs(map.luma[i] - data[i * 4 + 1]) > 32) changed++
-        this.fresh = changed < map.luma.length * 0.41
-      }
-      if (this.busy || time < this.next) return
-      if (!this.worker) {
-        const worker = (this.worker = new Worker(new URL('./depth.worker.ts', import.meta.url), {
-          type: 'module',
-        }))
-        worker.onerror = (e) => {
-          e.preventDefault()
-          if (worker === this.worker) this.fail(e.message)
-        }
-        worker.onmessageerror = () => {
-          if (worker === this.worker) this.fail('Invalid depth response')
-        }
-        worker.onmessage = ({ data }: MessageEvent<DepthMap | 'ready' | { error: string }>) => {
-          if (worker !== this.worker) return
-          this.busy = false
-          if (data === 'ready') return
-          if ('error' in data) return this.fail(data.error)
-          const elapsed = performance.now() - data.time
-          if (elapsed > 480) this.longSide = 210
-          this.next = Math.max(this.next, performance.now() + Math.min(800, elapsed * 0.65))
-          this.latest = data
-          this.fresh = false
-          this.lastCheck = 0
-        }
-        this.busy = true
-        worker.postMessage({
-          base: new URL(import.meta.env.BASE_URL, document.baseURI).href,
-        } satisfies DepthJob)
-        return
-      }
-      const scale = this.longSide / Math.max(source.width, source.height)
+      // Nobody is about to throw without a hand in view. Keep one map warm.
+      const interval = aiming ? 420 : hand ? 570 : 3000
+      if (this.busy || time < Math.max(this.rest, this.sent + interval)) return
+      if (!this.worker) return this.open()
+      const scale = sizes[this.size] / Math.max(source.width, source.height)
       // ViT uses 14-pixel patches.
       const size = (n: number) => Math.max(84, 14 * Math.round((n * scale) / 14))
       this.small ??= new OffscreenCanvas(1, 1).getContext('2d', { alpha: false })!
       copyFrame(this.small, source, size(source.width), size(source.height))
       const image = this.small.canvas.transferToImageBitmap()
       this.busy = true
-      this.next = time + (aiming ? 420 : hand ? 570 : 900)
-      this.worker.postMessage({ image, hand: hand?.image, time } satisfies DepthJob, [image])
+      this.sent = time
+      this.taken = sight?.pose
+      this.worker.postMessage({ image, hand: hand?.image, metres, time } satisfies DepthJob, [image])
     } catch (e) {
       this.fail(e)
     }
+  }
+  private open() {
+    const worker = (this.worker = new Worker(new URL('./depth.worker.ts', import.meta.url), {
+      type: 'module',
+    }))
+    worker.onerror = (e) => {
+      e.preventDefault()
+      if (worker === this.worker) this.fail(e.message)
+    }
+    worker.onmessageerror = () => {
+      if (worker === this.worker) this.fail('Invalid depth response')
+    }
+    worker.onmessage = ({ data }: MessageEvent<DepthMap | 'ready' | { error: string }>) => {
+      if (worker !== this.worker) return
+      this.busy = false
+      if (data === 'ready') return
+      if ('error' in data) return this.fail(data.error)
+      this.elapsed = performance.now() - data.time
+      if (this.elapsed > (this.size ? 700 : 480) && this.size < sizes.length - 1) this.size++
+      // Leave the core idle at least as long as it worked. Phones throttle.
+      this.rest = performance.now() + Math.min(2400, this.elapsed * 1.1)
+      this.latest = data
+      this.pose = this.taken
+      this.fresh = false
+      this.lastCheck = 0
+    }
+    this.busy = true
+    worker.postMessage({
+      base: new URL(import.meta.env.BASE_URL, document.baseURI).href,
+    } satisfies DepthJob)
   }
   private fail(e: unknown) {
     this.stop()
@@ -97,9 +144,9 @@ export class DepthCamera {
     this.worker?.terminate()
     this.worker = undefined
     this.guard = this.small = undefined
-    this.latest = undefined
+    this.latest = this.pose = this.taken = undefined
     this.busy = this.disabled = this.fresh = false
-    this.next = this.lastCheck = 0
-    this.longSide = 280
+    this.sent = -Infinity
+    this.rest = this.lastCheck = this.size = this.elapsed = 0
   }
 }

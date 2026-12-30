@@ -1,3 +1,5 @@
+import type { Quaternion } from 'three'
+
 /** Box in the original sensor image, before display cropping or mirroring. */
 export type Detection = {
   x: number
@@ -47,6 +49,7 @@ export function isGripper(box: Detection, joints?: Float32Array) {
 }
 
 const interval = 200
+const idle = 1300
 const lifetime = 450
 const empty: readonly Detection[] = []
 
@@ -57,39 +60,54 @@ export class ObjectTracker {
   private preview?: OffscreenCanvasRenderingContext2D
   private loading?: HTMLCanvasElement
   private landmarks?: Float32Array
+  private taken?: Quaternion
   private disabled = false
   private busy = false
   private latest = -Infinity
   private submitted = -Infinity
   private frameArrival = 0
   private deadline = 0
-  private result?: { boxes: Detection[]; timeMs: number; deadline: number }
+  private started = 0
+  private elapsed = 0
+  private result?: { boxes: Detection[]; timeMs: number; deadline: number; pose?: Quaternion }
+
+  get pose() {
+    return this.result?.pose
+  }
 
   get detections(): readonly Detection[] {
     // Use both clocks: the stream may stall, or it may skip forward while a
     // previous detection is still in flight.
     const result = this.result
-    if (!result || this.latest - result.timeMs >= lifetime || performance.now() >= result.deadline) {
+    if (
+      !result ||
+      this.latest - result.timeMs >= Math.max(lifetime, this.elapsed * 3.5) ||
+      performance.now() >= result.deadline
+    ) {
       return empty
     }
     return result.boxes
   }
 
-  observe(source: HTMLCanvasElement, timeMs: number, hand?: Float32Array): void {
+  observe(source: HTMLCanvasElement, timeMs: number, hand?: Float32Array, pose?: Quaternion): void {
     if (this.disabled || !Number.isFinite(timeMs) || timeMs <= this.latest) return
     if (!source.width || !source.height) return
     this.latest = timeMs
     this.frameArrival = performance.now()
-    if (!this.worker) {
-      this.loading = source
-      this.landmarks = hand
-      this.start()
-    } else if (this.loading) {
+    if (!this.worker || this.loading) {
       // Until the model is ready keep only the latest frame-locked surface.
       this.loading = source
       this.landmarks = hand
-    } else if (!this.busy && timeMs - this.submitted >= interval) {
+      this.taken = pose
+      if (!this.worker) this.start()
+    } else if (
+      !this.busy &&
+      timeMs - this.submitted >= Math.max(hand ? interval : idle, this.elapsed * 2.5)
+    ) {
+      // Nothing can be thrown without a hand. Slow phones also need a pause
+      // between runs, as the hand model shares the same processor.
       this.landmarks = hand
+      this.taken = pose
       this.send(source)
     }
   }
@@ -115,10 +133,12 @@ export class ObjectTracker {
           return
         }
         this.busy = false
+        this.elapsed = performance.now() - this.started
         this.result = {
           boxes: data.boxes.filter((box) => !isGripper(box, this.landmarks)),
           timeMs: data.timeMs,
           deadline: this.deadline,
+          pose: this.taken,
         }
       }
       const base = new URL(import.meta.env.BASE_URL, document.baseURI).href
@@ -141,8 +161,9 @@ export class ObjectTracker {
       this.preview.drawImage(source, 0, 0, width, height)
       const image = canvas.transferToImageBitmap()
       this.busy = true
+      this.started = performance.now()
       this.submitted = this.latest
-      this.deadline = this.frameArrival + lifetime
+      this.deadline = this.frameArrival + Math.max(lifetime, this.elapsed * 3.5)
       this.worker!.postMessage({ type: 'frame', image, timeMs: this.latest } satisfies ObjectRequest, [image])
     } catch (error) {
       this.fail(error)
@@ -159,9 +180,10 @@ export class ObjectTracker {
     this.worker?.terminate()
     this.worker = undefined
     this.preview = undefined
-    this.landmarks = undefined
+    this.landmarks = this.taken = undefined
     this.loading = undefined
     this.disabled = this.busy = false
+    this.elapsed = 0
     this.latest = this.submitted = -Infinity
     this.result = undefined
   }

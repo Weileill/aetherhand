@@ -103,6 +103,14 @@ export class GestureEngine {
     this.resetGrip()
   }
 
+  /** The hand was busy with another control. Whatever it does now, such as
+   * a closed fist, must not grab. A new and deliberate pinch still can. */
+  resume(time: number) {
+    this.reset()
+    this.rearmGap = 0.66
+    this.lostThrowAt = time
+  }
+
   private clearApproach() {
     this.nearSince = Infinity
     this.nearSamples = 0

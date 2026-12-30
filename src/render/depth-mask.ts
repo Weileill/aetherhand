@@ -1,65 +1,119 @@
 import {
-  BufferGeometry,
-  DoubleSide,
-  Float32BufferAttribute,
+  DataTexture,
+  FloatType,
   Mesh,
-  MeshBasicMaterial,
-  Uint16BufferAttribute,
+  PlaneGeometry,
+  Quaternion,
+  RedFormat,
+  ShaderMaterial,
+  Vector4,
 } from 'three'
 import type { DepthMap } from '../tracking/depth'
-import { atDepth, toScreen, type View } from '../game/flight'
+import type { View } from '../game/flight'
 import type { Rect } from './layout'
 
-// Depth-only surface. A small setback tolerates uncertainty in scale and
-// keeps the impact on its support visible. Never bridge a depth jump.
+/** Writes the measured depth of the room, so that walls and furniture hide
+ * what falls behind them. A small setback tolerates uncertainty in scale and
+ * keeps an impact on its support visible. */
 export class DepthMask {
-  private geometry = new BufferGeometry()
-  private positions = new Float32BufferAttribute(new Float32Array(80 * 80 * 3), 3)
-  private faces = new Uint16BufferAttribute(new Uint16Array(80 * 80 * 6), 1)
   private last?: DepthMap
-  private crop?: Rect
-  readonly mesh = new Mesh(this.geometry, new MeshBasicMaterial({ colorWrite: false, side: DoubleSide }))
+  private readonly inverse = new Quaternion()
+  readonly mesh = new Mesh(
+    new PlaneGeometry(2, 2),
+    new ShaderMaterial({
+      colorWrite: false,
+      uniforms: {
+        map: { value: null as DataTexture | null },
+        crop: { value: new Vector4() },
+        mirror: { value: 0 },
+        turn: { value: this.inverse },
+      },
+      vertexShader: `
+        varying vec2 lens;
+        varying vec2 zed;
+        varying vec2 scale;
+        void main(){
+          scale=vec2(projectionMatrix[0][0],projectionMatrix[1][1]);
+          zed=vec2(projectionMatrix[2][2],projectionMatrix[3][2]);
+          lens=position.xy/scale;
+          gl_Position=vec4(position.xy,0.,1.);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 lens;
+        varying vec2 zed;
+        varying vec2 scale;
+        uniform highp sampler2D map;
+        uniform vec4 crop;
+        uniform vec4 turn;
+        uniform float mirror;
+        void main(){
+          // Look in the same direction through the older picture.
+          vec3 ray=vec3(lens,-1.);
+          ray+=2.*cross(turn.xyz,cross(turn.xyz,ray)+turn.w*ray);
+          if(ray.z>-.15) discard;
+          vec2 p=ray.xy*scale/-ray.z;
+          p=(vec2(.5+.5*p.x,.5-.5*p.y)-crop.xy)/crop.zw;
+          if(mirror>.5) p.x=1.-p.x;
+          if(p.x<0.||p.y<0.||p.x>1.||p.y>1.) discard;
+          ivec2 size=textureSize(map,0);
+          vec2 at=p*vec2(size)-.5;
+          ivec2 cell=ivec2(floor(at));
+          vec2 f=at-floor(at);
+          vec4 w=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+          ivec2 top=size-1;
+          vec4 v=vec4(
+            texelFetch(map,clamp(cell,ivec2(0),top),0).r,
+            texelFetch(map,clamp(cell+ivec2(1,0),ivec2(0),top),0).r,
+            texelFetch(map,clamp(cell+ivec2(0,1),ivec2(0),top),0).r,
+            texelFetch(map,clamp(cell+ivec2(1,1),ivec2(0),top),0).r);
+          float near=max(max(v.x,v.y),max(v.z,v.w));
+          float far=min(min(v.x,v.y),min(v.z,v.w));
+          float inverse=dot(v,w);
+          // Never bridge a depth jump. Follow its outline smoothly instead.
+          if(near>far*1.21) inverse=dot(step(vec4((near+far)*.5),v),w)>.5?near:far;
+          if(inverse<=0.) discard;
+          float depth=1./(inverse*-ray.z);
+          gl_FragDepth=clamp(.5+.5*(zed.y/depth-zed.x),0.,1.);
+          gl_FragColor=vec4(0.);
+        }
+      `,
+    }),
+  )
   constructor() {
-    this.geometry.setAttribute('position', this.positions)
-    this.geometry.setIndex(this.faces)
     this.mesh.visible = false
     this.mesh.frustumCulled = false
     this.mesh.renderOrder = -101
   }
+  /** Rotation of the camera's surroundings since the map was photographed. */
+  turn(by: Quaternion | undefined) {
+    if (by) this.inverse.copy(by).invert()
+    else this.inverse.identity()
+  }
   set(map: DepthMap | undefined, crop: Rect, mirror: boolean, view: View) {
     this.mesh.visible = !!map
-    if (!map) {
-      this.last = undefined
-      return
-    }
-    if (map === this.last && crop === this.crop) return
-    this.crop = crop
+    const { uniforms } = this.mesh.material
+    uniforms.mirror.value = mirror ? 1 : 0
+    uniforms.crop.value.set(
+      crop.x / view.width,
+      crop.y / view.height,
+      crop.w / view.width,
+      crop.h / view.height,
+    )
+    if (map === this.last) return
     this.last = map
-    const { width: w, height: h, distance } = map
-    const step = Math.ceil(Math.max(w, h) / 80)
-    const stride = Math.ceil(w / step)
-    let index = 0,
-      triangles = 0
-    const triangle = (a: number, b: number, c: number) => {
-      const z1 = -this.positions.getZ(a),
-        z2 = -this.positions.getZ(b),
-        z3 = -this.positions.getZ(c)
-      if (Math.min(z1, z2, z3) * 1.21 < Math.max(z1, z2, z3) || !z1) return
-      this.faces.setXYZ(3 * triangles++, a, b, c)
-    }
-    for (let y = 0; y < h; y += step)
-      for (let x = 0; x < w; x += step) {
-        const d = distance[y * w + x]
-        const point = toScreen({ x: (x + 0.5) / w, y: (y + 0.5) / h }, crop, mirror)
-        const vertex = atDepth(point, d * 1.22, view)
-        this.positions.setXYZ(index, vertex.x, vertex.y, vertex.z)
-        if (x && y) {
-          triangle(index - stride - 1, index - stride, index)
-          triangle(index - stride - 1, index, index - 1)
-        }
-        index++
-      }
-    this.positions.needsUpdate = this.faces.needsUpdate = true
-    this.geometry.setDrawRange(0, triangles * 3)
+    uniforms.map.value?.dispose()
+    uniforms.map.value = null
+    if (!map) return
+    const { width, height, distance } = map
+    const texture = new DataTexture(
+      Float32Array.from(distance, (d) => (d ? 1 / (d * 1.18) : 0)),
+      width,
+      height,
+      RedFormat,
+      FloatType,
+    )
+    texture.needsUpdate = true
+    uniforms.map.value = texture
   }
 }

@@ -1,9 +1,19 @@
+import type { Quaternion } from 'three'
 import type { Point } from '../types'
 import type { Rect } from '../render/layout'
 
 export const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n))
 export type View = { width: number; height: number; focal: number }
-export type Sample = Point & { time: number; palm: number; outward?: Point }
+/** `palm` is the length of a palm facing the lens, in pixels, at the distance
+ * of the hand. `distance` to the fingertips and `turn`, the rotation of the
+ * hand, are absent for a mouse. */
+export type Sample = Point & {
+  time: number
+  palm: number
+  outward?: Point
+  distance?: number
+  turn?: Quaternion
+}
 export type Position = Point & { z: number }
 
 // A conventional wide phone lens, expressed in *cropped* CSS pixels. Keep
@@ -18,6 +28,17 @@ export function atDepth(p: Point, depth: number, v: View): Position {
     z: -depth,
   }
 }
+/** Place a point along its viewing ray. Turning the phone keeps this
+ * distance, while the depth along the optical axis changes. */
+export function atRange(p: Point, range: number, v: View): Position {
+  const x = (p.x - v.width / 2) / v.focal,
+    y = (v.height / 2 - p.y) / v.focal
+  const k = range / Math.hypot(x, y, 1)
+  return { x: x * k, y: y * k, z: -k }
+}
+export function fromScene(p: Position, v: View): Point {
+  return { x: v.width / 2 - (p.x * v.focal) / p.z, y: v.height / 2 + (p.y * v.focal) / p.z }
+}
 export function toSensor(p: Point, crop: Rect, mirrored: boolean) {
   const x = (p.x - crop.x) / crop.w
   return { x: mirrored ? 1 - x : x, y: (p.y - crop.y) / crop.h }
@@ -26,12 +47,12 @@ export function toScreen(p: Point, crop: Rect, mirrored: boolean) {
   return { x: crop.x + (mirrored ? 1 - p.x : p.x) * crop.w, y: crop.y + p.y * crop.h }
 }
 
-// Estimate pinch depth from projected palm size. This is a scale cue,
-// not a metric measurement of the person or the scene.
+/** Length of an average palm, wrist to middle knuckle, in metres. */
+export const PALM = 0.09
 export function grip(p: Sample, v: View, power: number) {
   const unit = Math.min(v.width, v.height)
   const palm = clamp(p.palm || unit * 0.16, 0.075 * unit, 0.38 * unit)
-  const depth = clamp((0.09 * v.focal) / palm, 0.18, 1.35)
+  const depth = clamp(p.distance ?? (PALM * v.focal) / palm, 0.18, 1.35)
   const px = clamp(palm * (0.77 + power * 0.48), unit * 0.11, unit * 0.34)
   // The tracked input is the midpoint of thumb and index. Keep part
   // of the model between them so that the thumb wraps the leading edge.
@@ -72,10 +93,17 @@ export function solve(samples: Sample[], v: View, power: number, now: number) {
   const speed = clamp(Math.hypot(vx, vy) * 0.32 + push * 0.21, 0, 1)
   // A slow release aims along the lens. A flick leads the reticle,
   // including sideways motion. Pull it clear of the gripping fingers.
-  const aim = {
-    x: v.width * 0.5 + (end.x - v.width * 0.5) * 0.32 + Math.tanh(vx * 0.52) * n * 0.24,
-    y: v.height * 0.4 + (end.y - v.height * 0.55) * 0.18 + Math.tanh(vy * 0.51) * n * 0.18,
-  }
+  // A mouse or a touch has no hand to aim with and points directly.
+  const aim = !end.palm
+    ? {
+        x: end.x + Math.tanh(vx * 0.52) * n * 0.2,
+        // Just clear of the finger that covers the picture.
+        y: end.y - Math.min(n * 0.2, 96) + Math.tanh(vy * 0.51) * n * 0.16,
+      }
+    : {
+        x: v.width * 0.5 + (end.x - v.width * 0.5) * 0.32 + Math.tanh(vx * 0.52) * n * 0.24,
+        y: v.height * 0.4 + (end.y - v.height * 0.55) * 0.18 + Math.tanh(vy * 0.51) * n * 0.18,
+      }
   const separation = Math.hypot(end.x - aim.x, end.y - aim.y) / n
   const blend = clamp((0.3 - separation) / 0.16, 0, 1)
   aim.y += Math.min(0, end.y - n * 0.23 - aim.y) * blend * blend * (3 - 2 * blend)
@@ -89,13 +117,23 @@ export function solve(samples: Sample[], v: View, power: number, now: number) {
   return { aim, depth, duration, spin: vx < 0 ? -1 : 1 }
 }
 
-// Solve the initial vertical speed so that a projectile under gravity meets
-// the tracked image patch exactly at t=duration. Camera Z points backwards.
-export function flight(from: Position, target: Position, t: number, duration: number): Position {
-  const u = clamp(t / duration, 0, 1)
+// Solve the initial speed so that a projectile under gravity meets the
+// tracked image patch exactly at t=duration. Camera Z points backwards.
+// `up` opposes gravity: the phone may be pointed at the floor. Beyond
+// `duration` the same parabola continues for a throw that hits nothing.
+const level = { x: 0, y: 1, z: 0 }
+export function flight(
+  from: Position,
+  target: Position,
+  t: number,
+  duration: number,
+  up: Position = level,
+): Position {
+  const u = Math.max(0, t / duration)
+  const lift = 4.905 * duration * duration * u * (1 - u)
   return {
-    x: from.x + (target.x - from.x) * u,
-    y: from.y + (target.y - from.y) * u + 4.905 * duration * duration * u * (1 - u),
-    z: from.z + (target.z - from.z) * u,
+    x: from.x + (target.x - from.x) * u + lift * up.x,
+    y: from.y + (target.y - from.y) * u + lift * up.y,
+    z: from.z + (target.z - from.z) * u + lift * up.z,
   }
 }

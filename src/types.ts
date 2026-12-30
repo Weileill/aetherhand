@@ -12,6 +12,8 @@ export interface CameraFrame {
   timeMs: number
   inferenceMs: number
   hands: RawHand[]
+  /** The display is already ahead of this frame. Only the hands are news. */
+  live?: boolean
 }
 
 export interface Point {

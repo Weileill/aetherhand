@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import { GestureEngine, type Finger } from '../src/gesture'
+import { PalmMenu } from '../src/gesture/palm'
 import type { RawHand } from '../src/types'
 
 type Input = {
@@ -17,6 +18,7 @@ type Input = {
 // independent of the display crop, mirror transform and hand size.
 class Replay {
   engine = new GestureEngine()
+  private wheel = new PalmMenu()
   time = 0
   width = 960
   height = 720
@@ -65,6 +67,9 @@ class Replay {
 
   step(hands: RawHand[], dt = 33) {
     this.time += dt
+    // None of the gestures in this file may ever call the palm menu.
+    this.wheel.update(hands[0], this.time, this.width, this.height, true)
+    if (this.wheel.busy) throw new Error('palm menu mistook another gesture')
     return this.engine.update(hands, this.time, this.width, this.height, this.mode)
   }
 

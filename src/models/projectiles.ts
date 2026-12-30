@@ -1,10 +1,7 @@
 import {
   BufferGeometry,
-  Color,
-  DoubleSide,
   Float32BufferAttribute,
   Group,
-  IcosahedronGeometry,
   InstancedMesh,
   MathUtils,
   Mesh,
@@ -13,11 +10,12 @@ import {
   MeshStandardMaterial,
   Object3D,
   SphereGeometry,
-  TorusGeometry,
   Vector2,
   Vector3,
   type Material,
 } from 'three'
+
+import { block, iceMaterial, plates } from './ice'
 
 export type Kind = 'swirl' | 'ink' | 'ice' | 'custom' | 'water'
 type Solid = Exclude<Kind, 'custom' | 'water'>
@@ -176,98 +174,17 @@ function liquid() {
   return surface(points, colors, index)
 }
 
-function chipped(radius: number, detail: number, jitter: number) {
-  const g = new IcosahedronGeometry(radius, detail)
-  const p = g.getAttribute('position')
-  const v = new Vector3()
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i),
-      y = p.getY(i),
-      z = p.getZ(i)
-    const displacement = radius * 0.061
-    v.set(
-      x + displacement * Math.sin(37 * y + 26 * z),
-      y + displacement * Math.sin(23 * z - 36 * x),
-      z + displacement * Math.sin(45 * x - 13 * y),
-    )
-    v.setLength(radius * (1 + jitter * Math.sin(x * 46.2 + y * 31.4 + z * 66.1)))
-    p.setXYZ(i, v.x, v.y, v.z)
-  }
-  g.computeVertexNormals()
-  return g
-}
-
-function glacier(root: Group) {
-  const inside = chipped(0.455, 5, 0.066),
-    rnd = random(29)
-  const p = inside.getAttribute('position'),
-    col: number[] = []
-  const c = new Color(),
-    pale = new Color(0xcbfeff)
-  for (let i = 0; i < p.count; i += 3) {
-    const tone = rnd()
-    c.set(0x053688).lerp(pale, tone * tone)
-    for (let j = i; j < i + 3; j++) {
-      const ice = 0.78 + 0.43 * p.getY(j) + 0.28 * rnd()
-      col.push(c.r * ice, c.g * ice, c.b * ice)
-    }
-  }
-  inside.setAttribute('color', new Float32BufferAttribute(col, 3))
-  mesh(root, inside, new MeshStandardMaterial({ vertexColors: true, roughness: 0.23, metalness: 0.21 }))
-  mesh(
-    root,
-    chipped(0.478, 3, 0.026),
-    new MeshStandardMaterial({
-      color: 0x6acdf6,
-      roughness: 0.17,
-      metalness: 0.18,
-      opacity: 0.29,
-      transparent: true,
-      depthWrite: false,
-    }),
-  ).renderOrder = 1
-  const crust = chipped(0.5, 3, 0.028)
-  const barycentric = new Float32Array(crust.getAttribute('position').count * 3)
-  for (let i = 0; i < barycentric.length / 3; i++) barycentric[3 * i + (i % 3)] = 1
-  crust.setAttribute('facet', new Float32BufferAttribute(barycentric, 3))
-  const glass = new MeshPhysicalMaterial({
-    color: 0xacddff,
-    roughness: 0.11,
-    metalness: 0.22,
-    clearcoat: 1,
-    clearcoatRoughness: 0.135,
-    transparent: true,
-    opacity: 0.35,
-    flatShading: true,
-    depthWrite: false,
-  })
-  glass.onBeforeCompile = (shader) => {
-    shader.vertexShader =
-      'attribute vec3 facet; varying vec3 prism;\n' +
-      shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nprism = facet;')
-    shader.fragmentShader =
-      'varying vec3 prism;\n' +
-      shader.fragmentShader.replace(
-        '#include <emissivemap_fragment>',
-        `
-        #include <emissivemap_fragment>
-        float edge=min(min(prism.x,prism.y),prism.z);
-        float glint=1.0-smoothstep(0.0,0.018+fwidth(edge)*0.85,edge);
-        float fresnel=pow(1.0-max(0.0,dot(normal,normalize(vViewPosition))),2.);
-        float frost=0.12+0.88*smoothstep(0.27,0.66,abs(dot(normal,vec3(0.7,-0.6,0.3))));
-        totalEmissiveRadiance+=vec3(0.83,1.55,1.98)*(glint*frost+fresnel);
-        diffuseColor.a=clamp(diffuseColor.a+0.49*fresnel+0.39*glint*frost,0.0,1.0);
-      `,
-      )
-  }
-  mesh(root, crust, glass).renderOrder = 2
-}
+// Grabs have independent lifetimes. Retain the deterministic base mesh only.
+let iceTemplate: BufferGeometry | undefined
 
 export function projectile(kind: Solid, color: string): Group {
   const root = new Group()
   if (kind === 'swirl') mesh(root, coil(), chocolate())
   else if (kind === 'ink') mesh(root, liquid(), pigment(color))
-  else glacier(root)
+  else {
+    iceTemplate ??= block(0.5, 15, 24, random(29))
+    mesh(root, iceTemplate.clone(), iceMaterial(0.8))
+  }
   return root
 }
 
@@ -363,18 +280,15 @@ function rivulet() {
   return surface(points, colors, index)
 }
 
-// Clip each crystal at the perpendicular bisectors between neighboring
-// nucleation points, then lift and bevel its face. No physics bodies needed.
+// Clip each plate at the perpendicular bisectors between neighboring
+// nucleation points. No physics bodies needed.
 function fractured(rnd: () => number) {
-  const points: number[] = [],
-    colors: number[] = []
   const circle = (r: number, a: number) => new Vector2(r * Math.cos(a), r * Math.sin(a))
-  const seeds = Array.from({ length: 47 }, () => circle(0.598 * rnd() ** 0.68, rnd() * tau))
-  const edge = Array.from({ length: 48 }, (_, i) => circle(0.585, (tau * i) / 48))
-  const pale = new Color(0xe2ffff),
-    cold = new Color(0x073e98),
-    blue = new Color(0x44bbfb)
-  for (const seed of seeds) {
+  const seeds = Array.from({ length: 34 }, () => circle(0.6 * rnd() ** 0.62, rnd() * tau))
+  const edge = Array.from({ length: 40 }, (_, i) =>
+    circle(0.56 * (1 + 0.2 * Math.sin(i * 2.7 + 5 * rnd())), (tau * i) / 40),
+  )
+  const cells = seeds.flatMap((seed) => {
     let polygon = edge
     for (const other of seeds) {
       if (seed === other) continue
@@ -391,77 +305,29 @@ function fractured(rnd: () => number) {
       }
       polygon = clipped
     }
-    const lift = 0.048 + rnd() * 0.062
-    const tint = cold.clone().lerp(blue, rnd() ** 2)
-    const side = blue.clone().lerp(pale, rnd())
-    const corners = polygon.map((v) => {
-      const r = 1 + 0.078 * Math.sin(7 * v.angle()) + 0.07 * Math.cos(12 * v.angle())
-      const q = v.clone().multiplyScalar(r).lerp(seed, 0.041)
-      return new Vector3(q.x, q.y, rnd() * 0.051)
-    })
-    for (let i = 0; i < corners.length; i++) {
-      const a = corners[i],
-        b = corners[(i + 1) % corners.length]
-      points.push(a.x, a.y, a.z, b.x, b.y, b.z, seed.x, seed.y, lift)
-      colors.push(...pale.toArray(), ...side.toArray(), ...tint.toArray())
+    // Plates near the rim have come loose, and leave gaps.
+    if (polygon.length < 3 || rnd() < seed.length() - 0.3) return []
+    const center = polygon.reduce((sum, v) => sum.add(v), new Vector2()).divideScalar(polygon.length)
+    const away = 1 + 0.7 * center.length() ** 3
+    const place = (v: Vector2) => {
+      const q = v.clone().lerp(center, 0.012).sub(center).addScaledVector(center, away)
+      return new Vector3(q.x, q.y, 0.002)
     }
-  }
-
-  // Jagged stress fractures growing out from the center of the impact.
-  function crack(start: Vector2, angle: number, width: number, n: number) {
-    let p = start
-    for (let i = 0; i < n; i++) {
-      const dir = angle + 0.88 * (rnd() - 0.5)
-      const next = p.clone().add(circle(0.054 + 0.11 * rnd(), dir))
-      const normal = circle(width * (1 - i / n), dir + Math.PI / 2)
-      const a = p.clone().add(normal),
-        b = p.clone().sub(normal)
-      const c = next.clone().add(normal),
-        d = next.clone().sub(normal)
-      points.push(
-        a.x,
-        a.y,
-        0.012,
-        b.x,
-        b.y,
-        0.011,
-        c.x,
-        c.y,
-        0.018,
-        c.x,
-        c.y,
-        0.018,
-        b.x,
-        b.y,
-        0.011,
-        d.x,
-        d.y,
-        0.012,
-      )
-      for (let k = 0; k < 6; k++) colors.push(...(k === 1 || k > 3 ? cold : pale).toArray())
-      if (i === 2 && n > 5) crack(next, angle + (rnd() > 0.5 ? 0.68 : -0.68), width * 0.51, 3)
-      p = next
-    }
-  }
-  for (let i = 0; i < 17; i++) {
-    const angle = ((i + 0.64 * rnd()) * tau) / 17
-    crack(circle(0.457, angle), angle, 0.016 + 0.017 * rnd(), 3 + Math.floor(6 * rnd()))
-  }
-  return surface(points, colors)
+    return [{ center: place(center), rim: polygon.map(place) }]
+  })
+  const geometry = new BufferGeometry()
+  geometry.setAttribute('position', plates(cells, rnd))
+  geometry.computeVertexNormals()
+  return geometry
 }
 
 function debris(root: Group, ice: boolean, heavy: boolean, material: Material, rnd: () => number) {
   const count = ice ? 51 : heavy ? 36 : 46
-  const geometry = ice ? chipped(1, 0, 0.21) : new SphereGeometry(1, 10, 7)
+  const geometry = ice ? block(1, 3, 9, rnd) : new SphereGeometry(1, 10, 7)
   const tint: number[] = []
   for (let i = 0; i < geometry.getAttribute('position').count; i++) {
-    if (ice) {
-      const c = rnd()
-      tint.push(0.05 + c * c * 0.61, 0.35 + c * 0.54, 1)
-    } else {
-      const shade = 0.61 + 0.39 * smooth(geometry.getAttribute('position').getZ(i) * 1.8)
-      tint.push(shade, shade, shade)
-    }
+    const shade = 0.61 + 0.39 * smooth(geometry.getAttribute('position').getZ(i) * 1.8)
+    tint.push(shade, shade, shade)
   }
   geometry.setAttribute('color', new Float32BufferAttribute(tint, 3))
   const batch = new InstancedMesh(geometry, material, count)
@@ -551,50 +417,98 @@ function contactShadow(parent: Object3D) {
   return m
 }
 
-function wave(color: string): Impact {
+// Rime creeps outward from under the plates and binds them to the surface.
+function frost(parent: Object3D) {
+  const points: number[] = [],
+    rgba: number[] = [],
+    index: number[] = []
+  for (const [r, a] of [
+    [0, 0.62],
+    [0.4, 0.56],
+    [0.56, 0.4],
+    [0.7, 0.14],
+    [0.92, 0],
+  ]) {
+    if (points.length) bridge(index, points.length / 3 - 144, 144)
+    for (let i = 0; i < 144; i++) {
+      const theta = (tau * i) / 144
+      const needles = 0.5 * Math.sin(theta * 31) + 0.5 * Math.sin(theta * 47 + 2)
+      const radius = r * (1 + 0.07 * Math.sin(5 * theta) + r * 0.17 * needles)
+      points.push(radius * Math.sin(theta), radius * Math.cos(theta), -0.002)
+      rgba.push(1, 1, 1, a * (0.86 + 0.14 * needles))
+    }
+  }
+  const g = surface(points, [], index)
+  g.setAttribute('color', new Float32BufferAttribute(rgba, 4))
+  const m = new MeshStandardMaterial({
+    color: 0xb9dcf2,
+    roughness: 0.75,
+    transparent: true,
+    vertexColors: true,
+    depthWrite: false,
+  })
+  mesh(parent, g, m).renderOrder = -1
+  return m
+}
+
+// A solid object kicks up a thin veil of dust where it lands.
+function dust(): Impact {
   const root = new Group()
-  const material = new MeshBasicMaterial({ color, transparent: true, depthWrite: false })
-  const hoop = mesh(root, new TorusGeometry(0.5, 0.013, 8, 72), material)
+  const points: number[] = [],
+    rgba: number[] = [],
+    index: number[] = []
+  for (const [r, a] of [
+    [0.2, 0],
+    [0.55, 0.34],
+    [0.72, 0.42],
+    [1, 0],
+  ]) {
+    if (points.length) bridge(index, points.length / 3 - 48, 48)
+    for (let i = 0; i < 48; i++) {
+      const theta = (tau * i) / 48
+      const radius = r * (1 + 0.05 * Math.sin(5 * theta) + 0.06 * Math.sin(11 * theta + 1))
+      points.push(radius * Math.sin(theta), radius * Math.cos(theta), 0.02)
+      rgba.push(1, 1, 1, a * (0.7 + 0.3 * Math.sin(7 * theta)))
+    }
+  }
+  const geometry = surface(points, [], index)
+  geometry.setAttribute('color', new Float32BufferAttribute(rgba, 4))
+  const material = new MeshStandardMaterial({
+    color: 0xcfc6b8,
+    transparent: true,
+    vertexColors: true,
+    depthWrite: false,
+    roughness: 1,
+  })
+  const veil = mesh(root, geometry, material)
   return {
     root,
     update(age) {
-      const u = ease(age / 0.39)
-      hoop.scale.setScalar(0.58 + u * 1.59)
-      material.opacity = 0.78 * (1 - smooth(age / 0.39))
-      root.visible = age < 0.39
+      const u = ease(age / 0.7)
+      veil.scale.setScalar(0.4 + u)
+      material.opacity = 1 - smooth(age / 0.7)
+      root.visible = age < 0.7
     },
   }
 }
 
 export function contactBurst(kind: Kind, color: string, normalY = 0): Impact {
   const downhill = Math.sqrt(Math.max(0, 1 - normalY ** 2))
-  if (kind === 'custom') return wave(color)
+  if (kind === 'custom') return dust()
   const ice = kind === 'ice',
     thick = kind === 'swirl'
   const root = new Group()
   const rnd = random(Math.floor(Math.random() * 0x7fffffff))
   const coat = ice
-    ? new MeshStandardMaterial({
-        vertexColors: true,
-        transparent: true,
-        roughness: 0.16,
-        metalness: 0.2,
-        side: DoubleSide,
-      })
+    ? iceMaterial(0.1)
     : thick
       ? chocolate()
       : pigment(color)
   coat.transparent = true
   const splash = mesh(root, ice ? fractured(rnd) : puddle(thick, rnd), coat)
   const shadow = contactShadow(splash)
-  const pieces = ice
-    ? new MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.12,
-        metalness: 0.22,
-        transparent: true,
-      })
-    : coat
+  const rime = ice ? frost(splash) : undefined
+  const pieces = ice ? iceMaterial(1.2) : coat
   const spray = debris(root, ice, thick, pieces, rnd)
   const drips = Array.from({ length: ice ? 0 : thick ? 4 : 6 }, (_, i) => ({
     x: ((i + 0.11 + 0.74 * rnd()) / (thick ? 4 : 6)) * 0.9 - 0.45,
@@ -614,8 +528,9 @@ export function contactBurst(kind: Kind, color: string, normalY = 0): Impact {
     root.visible = age < 6
     if (!root.visible) return
     pieces.opacity = fade
-    coat.opacity = fade * (ice ? 0.79 : 1)
-    shadow.opacity = fade * (ice ? 0.81 : 1)
+    coat.opacity = fade
+    shadow.opacity = fade * (ice ? 0.4 : 1)
+    if (rime) rime.opacity = fade * smooth(age / 0.5)
     const spread = ease(age / (thick ? 0.204 : 0.158))
     const radius = 0.47 + 0.53 * spread + 0.08 * Math.sin(Math.PI * spread)
     splash.scale.set(radius, radius, ice ? 1 : 1 + (1 - spread) * 2.1)
