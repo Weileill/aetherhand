@@ -1,0 +1,29 @@
+{
+  "name": "aetherhand",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "predev": "node scripts/assets.mjs",
+    "dev": "vite",
+    "check": "tsc --noEmit",
+    "prebuild": "node scripts/assets.mjs",
+    "build": "npm run check && vite build && node scripts/offline.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "1.5.0",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "@types/three": "0.188.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

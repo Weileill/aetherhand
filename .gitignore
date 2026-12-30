@@ -1,0 +1,10 @@
+node_modules/
+dist/
+public/wasm/
+.scratch/
+.taste-skill/
+playwright-report/
+test-results/
+*.log
+.env*
+.DS_Store

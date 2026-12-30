@@ -1,0 +1,9 @@
+{
+  "lightning": { "pose": "open", "motion": "burst", "holdMs": 120, "windowMs": 200, "cooldownMs": 320 },
+  "shield": { "pose": "open", "motion": "still", "holdMs": 300, "cooldownMs": 240 },
+  "cut": { "pose": "chop", "motion": "swipe", "minSpeed": 6, "cooldownMs": 250 },
+  "orb": { "pose": "claw", "motion": "hold", "holdMs": 300, "chargeMs": 1500, "cooldownMs": 480 },
+  "sigil": { "pose": "point", "motion": "circle", "maxLayers": 3, "cooldownMs": 520 },
+  "menu": { "pose": "blade", "motion": "down", "holdMs": 150, "minSpeed": 3.2, "cooldownMs": 520 },
+  "record": { "pose": "thumbUp", "motion": "still", "holdMs": 1000, "cooldownMs": 1500 }
+}
