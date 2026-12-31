@@ -406,7 +406,15 @@ test('phone controls stay visible and the tools remain usable in landscape', asy
  * worker protocol, frame locking, projection, gestures and rendering. */
 async function puppet(page: Page, ms = { CPU: 12, GPU: 12 }) {
   await page.addInitScript((ms) => {
-    const state = { fingers: [0, 0, 0, 0, 0], pinch: false, x: 0.5, y: 0.55, visible: false, back: false }
+    const state = {
+      fingers: [0, 0, 0, 0, 0],
+      pinch: false,
+      x: 0.5,
+      y: 0.55,
+      visible: false,
+      back: false,
+      crossed: false,
+    }
     Object.assign(window, { hand: state, delegates: [] as string[] })
     const joints = () => {
       const list = [[0, 0, 0]]
@@ -433,6 +441,15 @@ async function puppet(page: Page, ms = { CPU: 12, GPU: 12 }) {
       ]
       roots.forEach(([x, y], i) => chain(x, y, (1.4 - i) * 0.2, [0.04, 0.026, 0.021], rest[i]))
       if (state.pinch) list[4] = [list[8][0] + 0.006, list[8][1] - 0.008, list[8][2]]
+      if (state.crossed) {
+        list[4] = [-0.027, 0.073, 0.01]
+        list[6] = [0.029, 0.122, 0]
+        list[7] = [0.017, 0.144, 0]
+        list[8] = [0.009, 0.159, 0]
+        list[10] = [-0.005, 0.129, 0]
+        list[11] = [0.002, 0.148, -0.008]
+        list[12] = [0.012, 0.165, -0.013]
+      }
       return state.back ? list.map(([x, y, z]) => [-x, y, -z]) : list
     }
     const Original = window.Worker
@@ -477,7 +494,15 @@ async function puppet(page: Page, ms = { CPU: 12, GPU: 12 }) {
     } as never
   }, ms)
 }
-type Puppet = { fingers: number[]; pinch: boolean; x: number; y: number; visible: boolean; back: boolean }
+type Puppet = {
+  fingers: number[]
+  pinch: boolean
+  x: number
+  y: number
+  visible: boolean
+  back: boolean
+  crossed: boolean
+}
 const act = (page: Page, change: Partial<Puppet>) =>
   page.evaluate((c) => void Object.assign((window as unknown as { hand: Puppet }).hand, c), change)
 
@@ -553,6 +578,60 @@ test('a hand calls the wheel, picks by direction and fist, then pinches, aims an
   await act(page, { pinch: false, fingers: [0, 0, 0, 0, 0] })
   await expect(page.locator('#reset')).toBeVisible()
   await expect.poll(aim).toEqual({ reticle: false, path: false })
+  expect(errors).toEqual([])
+})
+
+test('crossing fingers replaces the scene but preserves the hand in captures and requires a second pose to close', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => {
+    if (/shader error|SHADER_ERROR|INVALID_OPERATION/i.test(m.text())) errors.push(m.text())
+  })
+  await puppet(page)
+  await hdCamera(page, 30)
+  await page.goto('./')
+  await page.locator('#start').click()
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  // Keep the synthetic fingers below the black hole so the palm and sky
+  // can be sampled independently even with a cropped landscape camera.
+  const seal = { visible: true, fingers: [0.6, 0, 0, 1, 1], crossed: true, y: 0.76 }
+  await act(page, seal)
+  const collapse = page.locator('#collapse')
+  await expect(collapse).toBeVisible()
+  // Hold past the transition, then check the actual exported pixels.
+  await page.waitForTimeout(1450)
+  await page.locator('#snapshot').click()
+  const preview = page.locator('#dialog img')
+  await expect(preview).toBeVisible()
+  const frame = await preview.evaluate(async (img: HTMLImageElement) => {
+    await img.decode()
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth
+    canvas.height = img.naturalHeight
+    const ctx = canvas.getContext('2d')!
+    ctx.drawImage(img, 0, 0)
+    const rgb = (x: number, y: number) =>
+      Array.from(ctx.getImageData(x * canvas.width, y * canvas.height, 1, 1).data).slice(0, 3)
+    return { core: rgb(0.5, 0.289), palm: rgb(0.5, 0.78), sky: rgb(0.8, 0.29) }
+  })
+  expect(Math.max(...frame.core)).toBeLessThan(23)
+  expect(frame.sky[2]).toBeGreaterThan(frame.sky[0] + 20)
+  expect(frame.palm[0]).toBeGreaterThan(95)
+  expect(frame.palm[0]).toBeGreaterThan(frame.palm[2] + 20)
+  await page.locator('#close').click()
+  await act(page, { visible: false })
+  await page.waitForTimeout(350)
+  await act(page, seal)
+  await page.waitForTimeout(420)
+  await expect(collapse).toBeVisible()
+  await act(page, { crossed: false, fingers: [0.6, 1, 1, 1, 1] })
+  await page.waitForTimeout(530)
+  await act(page, seal)
+  await expect(page.locator('#tune')).toBeVisible()
+  await expect(collapse).toBeHidden()
   expect(errors).toEqual([])
 })
 

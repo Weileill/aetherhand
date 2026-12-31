@@ -35,6 +35,17 @@ export class Feedback {
     src.start(ctx.currentTime + delay)
     return true
   }
+  horizon(open: boolean) {
+    if (open) {
+      this.play('ash', 0.21, 0.68)
+      this.pulse(116, 36, 0.14, 1.35)
+      this.noise(240, 1700, 0.065, 0.83)
+      this.pulse(43, 30, 0.12, 2.1)
+    } else {
+      this.play('silk', 0.24, 0.62)
+      this.pulse(56, 153, 0.08, 0.74)
+    }
+  }
   silk() {
     if (!this.play('silk', 0.48)) this.noise(6800, 520, 0.29, 0.19)
     this.pulse(360, 84, 0.05, 0.105)

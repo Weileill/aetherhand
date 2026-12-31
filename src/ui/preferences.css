@@ -1,3 +1,24 @@
+#body #expand {
+  min-height: 44px;
+  color: #e6f7ff;
+  background: #1d3450;
+}
+#collapse {
+  position: absolute;
+  left: 50%;
+  translate: -50%;
+  bottom: var(--bottom);
+  border-radius: 3px;
+  letter-spacing: 0.14em;
+  font-size: 13px;
+}
+.in-domain :is(#current, #aux, #reset, #undo, #lift, #hand, #reticle, #ink, #path, #shade),
+.recording #collapse {
+  visibility: hidden;
+}
+.in-domain #top {
+  opacity: 0.79;
+}
 #lens {
   min-height: 40px;
   font: inherit;

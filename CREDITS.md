@@ -1,6 +1,6 @@
 # 素材與授權
 
-AetherHand 程式碼採用 [MIT 授權](LICENSE)。標誌和圖示為手寫 SVG，安裝圖示由 [mark.svg](public/mark.svg) 轉出。投擲物、濺落模型、蛛絲與煙塵由 Three.js 建構。
+AetherHand 程式碼採用 [MIT 授權](LICENSE)。標誌和圖示為手寫 SVG，安裝圖示由 [mark.svg](public/mark.svg) 轉出。投擲物、濺落模型、蛛絲與煙塵由 Three.js 建構。領域的黑洞、星空與地表以自製 GLSL 著色器和立體網格即時繪製。
 
 [彈指、射絲與灰化音效](public/sfx)由本機 Audio Studio MCP 的 Stable Audio 3 生成，經剪輯與混音後由 Web Audio 播放。其餘提示音與備用音效由 Web Audio 即時合成。
 

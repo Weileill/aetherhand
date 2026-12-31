@@ -2,6 +2,7 @@ import './ui/style.css'
 import './ui/preferences.css'
 import { cameraPanel, cameraFormat, equipment } from './ui/preferences'
 import { CastGesture, type ShotLine } from './gesture/cast'
+import { DomainGesture } from './gesture/domain'
 import type { CameraFrame, Point, Tool } from './types'
 import type { Kind } from './models/projectiles'
 import { GestureEngine } from './gesture'
@@ -51,6 +52,7 @@ if (!canvas.getContext('webgl2', { antialias: tier < 2, alpha: true, powerPrefer
 const stage = new Studio(canvas, $<HTMLCanvasElement>('backdrop'), tier)
 const field = new Throws(stage, (kind) => sound.hit(kind))
 const cast = new CastGesture()
+const seal = new DomainGesture()
 let aiming = false
 let suppressUntil = -Infinity
 const savedScale = Number(recall('scale'))
@@ -284,6 +286,43 @@ function web(line: ShotLine) {
   setAim(false)
   updateActions()
 }
+function domainUI() {
+  document.body.classList.toggle('in-domain', stage.immersed)
+  $('collapse').hidden = !stage.expanded
+  if (screen === 'home') {
+    cameraStatus.textContent = '啟動中'
+    return
+  }
+  cameraStatus.textContent = stage.expanded ? '領域展開' : '等待手勢'
+  if (!stage.immersed) {
+    updateActions()
+    hint()
+  }
+}
+function switchDomain(origin: Point = { x: 0.5, y: 0.39 }) {
+  const t = performance.now()
+  cancel()
+  if (frozen) unfreeze()
+  closeRing()
+  closeMenu()
+  setAim(false)
+  setHover(null)
+  previous = undefined
+  cursor.hidden = true
+  gestureReset(t)
+  const domain = stage.prepareDomain()
+  domain.toggle(t, origin)
+  if (frame) domain.frame(frame)
+  domainUI()
+  sound.horizon(domain.open)
+  navigator.vibrate?.(domain.open ? [13, 55, 29] : 13)
+}
+function gestureReset(t: number) {
+  cast.reset(t + 250)
+  gestures.resume(t)
+  water.wait(t + 350)
+  palmMenu.reset()
+}
 function snap(at: Point, t: number) {
   // In drawing and measuring tools a snap only opens the menu. Don't
   // clear a hidden throw scene or discard the unfinished outline.
@@ -417,7 +456,7 @@ function position(e: PointerEvent) {
   return { x: e.clientX, y: e.clientY }
 }
 pad.onpointerdown = (e) => {
-  if (e.button !== 0 || pointer) return
+  if (stage.immersed || e.button !== 0 || pointer) return
   if (aiming) {
     web({
       origin: { x: innerWidth * 0.49, y: innerHeight * 0.86 },
@@ -478,7 +517,7 @@ function fingerFrame(incoming: CameraFrame) {
   }
   frame = incoming
   const hands = stage.frame(incoming, !!incoming.live || (frozen && !still))
-  const metres = field.observe(incoming, mode === 'throw' && !dialog.open && !!menu.hidden)
+  const metres = field.observe(incoming, !stage.immersed && mode === 'throw' && !dialog.open && !!menu.hidden)
   if (dialog.open || shotTimer !== undefined) {
     closeRing()
     if (pointer?.source === 'hand') cancel()
@@ -489,6 +528,21 @@ function fingerFrame(incoming: CameraFrame) {
   const t = incoming.timeMs
   if (t < suppressUntil || aiming) return
   const throwing = mode === 'throw' && menu.hidden
+  if (menu.hidden && !ring.open && (!pointer || pointer.source === 'hand')) {
+    const result = seal.update(hands[0], t, innerWidth, innerHeight)
+    if (result.toggle) {
+      switchDomain(result.toggle)
+      return
+    }
+    if (result.reserved && !pointer) {
+      stage.prepareDomain()
+      cursor.hidden = true
+      setHover(null)
+      previous = undefined
+      return
+    }
+  }
+  if (stage.immersed) return
   if (menu.hidden && !ring.open && (!pointer || (throwing && pointer.source === 'hand'))) {
     const action = cast.update(hands[0], t, innerWidth, innerHeight)
     if (action.snap) {
@@ -670,6 +724,7 @@ function stop() {
   field.stopTracking()
   field.motion.stop()
   field.scenery = undefined
+  seal.reset()
   path.draw(undefined, 0)
   cursor.hidden = reticle.hidden = true
   $('message').hidden = true
@@ -677,6 +732,7 @@ function stop() {
   board.clearMeasurement()
   show('throw')
   stage.clear()
+  domainUI()
   controls()
 }
 function cameraReady() {
@@ -873,7 +929,14 @@ $('tune').onclick = () => {
       dialog.close()
       snap({ x: innerWidth * 0.5, y: innerHeight * 0.62 }, performance.now())
     },
+    () => {
+      dialog.close()
+      switchDomain()
+    },
   )
+}
+$('collapse').onclick = () => {
+  if (stage.expanded) switchDomain()
 }
 $('current').onclick = (e) => {
   openRing({ x: innerWidth / 2, y: innerHeight / 2 }, false)
@@ -949,6 +1012,10 @@ triggerList.forEach((b) => (b.onclick = () => command(b.dataset.tool as Command)
 document.addEventListener('keydown', (e) => {
   if (dialog.open || e.target instanceof HTMLInputElement || screen === 'home') return
   sound.unlock()
+  if (stage.immersed) {
+    if (e.key === 'Escape' && stage.expanded) switchDomain()
+    return
+  }
   if (e.key === 'Escape') {
     if (clip.busy) clip.stop()
     else if (shotTimer !== undefined) cancelShot()
@@ -1009,6 +1076,11 @@ function render(t: number) {
   }
   path.draw(mark, t)
   stage.render(field.held, dt)
+  // Capturing a still can also render the last frame of a collapse.
+  if (!stage.immersed && document.body.classList.contains('in-domain')) {
+    gestureReset(t)
+    domainUI()
+  }
   clip.frame(t)
 }
 // Open the page with ?debug to read how this device copes.

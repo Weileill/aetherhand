@@ -17,6 +17,7 @@ import { HandMask } from './occlusion'
 import { DepthMask } from './depth-mask'
 import { Ambient } from './ambient'
 import { Glow } from './glow'
+import { Domain } from './domain'
 import { Quality } from './quality'
 import { remember } from '../storage'
 import { projection, type View } from '../game/flight'
@@ -58,6 +59,20 @@ export class Studio {
   private raw: CanvasRenderingContext2D
   private ambient: Ambient
   private glow = new Glow()
+  private domain?: Domain
+  get immersed() {
+    return !!this.domain?.visible
+  }
+  get expanded() {
+    return !!this.domain?.open
+  }
+  prepareDomain() {
+    if (!this.domain) {
+      this.domain = new Domain()
+      this.domain.prepare(this.renderer)
+    }
+    return this.domain
+  }
   private lastProbe = -Infinity
   private reflected = -Infinity
   private readonly warmed = new Map<string, Object3D>()
@@ -93,15 +108,7 @@ export class Studio {
     this.ambient = new Ambient(this.renderer)
     this.scene.environment = this.ambient.reflect(this.up, 1)
     this.rim.position.set(3, 3, -5)
-    this.scene.add(
-      this.props,
-      this.grasp,
-      this.depthMask.mesh,
-      this.hand.mesh,
-      this.key,
-      this.hemi,
-      this.rim,
-    )
+    this.scene.add(this.props, this.grasp, this.depthMask.mesh, this.hand.mesh, this.key, this.hemi, this.rim)
     this.resize()
   }
   resize() {
@@ -165,10 +172,11 @@ export class Studio {
       this.backdrop.height = h
       this.resize()
     }
+    if (this.domain?.covers && this.domain.open) return
     this.raw.setTransform(mirror ? -1 : 1, 0, 0, 1, mirror ? w : 0, 0)
     this.raw.drawImage(source, 0, 0)
     const now = performance.now()
-    if (now - this.lastProbe > 280) {
+    if (!this.domain?.covers && now - this.lastProbe > 280) {
       this.lastProbe = now
       this.adaptLight(now)
     }
@@ -179,9 +187,11 @@ export class Studio {
     const crop = frozen ? cover(w, h, frame.source.width, frame.source.height) : this.crop
     const hands = frame.hands.map((hd) => project(hd, crop, w, h, frame.mirrored))
     this.skin = hands[0]
+    this.domain?.frame(frame)
     return hands
   }
   clear() {
+    this.domain?.reset()
     this.lastProbe = this.reflected = -Infinity
     this.ambient.reset()
     this.skin = undefined
@@ -190,8 +200,14 @@ export class Studio {
     this.raw.fillRect(0, 0, this.backdrop.width, this.backdrop.height)
     this.render(false)
   }
-  render(gripping: boolean, dt = 0) {
-    if (!this.props.visible || (!this.props.children.length && !this.grasp.children.length)) {
+  render(gripping: boolean, dt = 0, capture = false) {
+    const now = performance.now()
+    if (this.immersed) this.domain!.advance(now)
+    const objects =
+      !this.domain?.covers &&
+      this.props.visible &&
+      !!(this.props.children.length || this.grasp.children.length)
+    if (!objects && !this.immersed) {
       if (this.filled) this.renderer.clear()
       this.filled = false
       return
@@ -200,6 +216,11 @@ export class Studio {
       remember('quality', String(this.quality.level))
       this.renderer.setPixelRatio(this.ratio())
     }
+    if (objects) this.drawObjects(gripping)
+    if (this.immersed) this.domain!.draw(this.renderer, this.view, now, this.quality.level, objects, capture)
+    this.filled = true
+  }
+  private drawObjects(gripping: boolean) {
     // A held object sits in front of the palm, while older splashes
     // stay behind the whole hand. Only run two passes if both exist.
     const drawingWorld = !!this.props.children.length
@@ -225,7 +246,6 @@ export class Studio {
       mask.visible = visible
     }
     if (!this.quality.level) this.glow.apply(this.renderer)
-    this.filled = true
   }
   composite(c: CanvasRenderingContext2D, ink: HTMLCanvasElement) {
     const { width, height } = c.canvas
@@ -233,9 +253,9 @@ export class Studio {
     c.setTransform(width / this.view.width, 0, 0, height / this.view.height, 0, 0)
     c.drawImage(this.backdrop, x, y, w, h)
     c.resetTransform()
-    if (this.props.visible && (this.props.children.length || this.grasp.children.length))
+    if (this.immersed || (this.props.visible && (this.props.children.length || this.grasp.children.length)))
       c.drawImage(this.canvas, 0, 0, width, height)
-    c.drawImage(ink, 0, 0, width, height)
+    if (!this.immersed) c.drawImage(ink, 0, 0, width, height)
   }
   capture(ink: HTMLCanvasElement, gripping: boolean) {
     const out = document.createElement('canvas')
@@ -244,7 +264,7 @@ export class Studio {
     const ratio = this.renderer.getPixelRatio()
     if (ratio !== this.fullRatio) this.renderer.setPixelRatio(this.fullRatio)
     try {
-      this.render(gripping)
+      this.render(gripping, 0, true)
       this.composite(out.getContext('2d')!, ink)
     } finally {
       if (ratio !== this.fullRatio) {

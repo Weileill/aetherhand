@@ -52,7 +52,13 @@ export function cameraPanel(tracker: Tracker, lens: string) {
     }
 }
 
-export function equipment(field: Throws, select: (i: number) => void, aim: () => void, snap: () => void) {
+export function equipment(
+  field: Throws,
+  select: (i: number) => void,
+  aim: () => void,
+  snap: () => void,
+  expand: () => void,
+) {
   const list = field.designs
   modal(
     '投擲設定',
@@ -66,7 +72,8 @@ export function equipment(field: Throws, select: (i: number) => void, aim: () =>
     <div class="presets designs">${list.map((design, i) => `<button data-design="${i}" aria-pressed="${field.kind === 'custom' && field.selected === i}" aria-label="造物 ${i + 1}"><svg viewBox="0 0 100 100"><polygon fill="${design.color}" points="${design.outline}"/></svg></button>`).join('')}</div>`
       : ''
   }
-  <div class="row"><button id="silk" class="solid">瞄準射絲</button><button id="snap" class="solid">彈指</button></div>`,
+  <div class="row"><button id="silk" class="solid">瞄準射絲</button><button id="snap" class="solid">彈指</button></div>
+  <button id="expand" class="solid">領域展開</button>`,
   )
   const factor = $<HTMLInputElement>('factor')
   const sync = () => {
@@ -95,4 +102,5 @@ export function equipment(field: Throws, select: (i: number) => void, aim: () =>
     .forEach((b) => (b.onclick = () => select(+b.dataset.design!)))
   $('silk').onclick = aim
   $('snap').onclick = snap
+  $('expand').onclick = expand
 }
