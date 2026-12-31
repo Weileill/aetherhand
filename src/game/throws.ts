@@ -7,6 +7,7 @@ import {
   MeshStandardMaterial,
   Object3D,
   Quaternion,
+  Raycaster,
   SRGBColorSpace,
   Vector3,
   type BufferAttribute,
@@ -18,7 +19,10 @@ import { DepthCamera, type DepthMap } from '../tracking/depth'
 import { Motion } from '../tracking/motion'
 import { ObjectTracker } from '../tracking/objects'
 import { clearSight, resolveContact, type Contact } from './contact'
-import { contactBurst, projectile, type Kind } from '../models/projectiles'
+import { contactBurst, projectile, impactLifetime, type Kind } from '../models/projectiles'
+import { Silk } from '../models/silk'
+import { disintegrate, type Remnant } from '../models/ash'
+import type { ShotLine } from '../gesture/cast'
 import { dispose, type Studio } from '../render/studio'
 import { Anchors, type Anchor } from '../tracking/anchors'
 import { Bearings, sensorOf, stand } from './space'
@@ -37,7 +41,14 @@ import {
 import type { Solid } from '../sketch'
 import type { CameraFrame, Point } from '../types'
 
+interface Design {
+  mesh: Mesh
+  color: string
+  outline: string
+}
 interface Item {
+  design?: Design
+  scale: number
   model: Object3D
   water?: Water
   kind: Kind
@@ -65,12 +76,16 @@ interface Airborne extends Item {
   tumble: Vector3
   turns: number
   shade?: Shade
+  location: Vector3
+  lost?: number
+  tracked: boolean
   splashed?: boolean
   hit?: ReturnType<typeof contactBurst>
 }
 interface Held extends Item {
   track: Sample[]
   prediction?: Sample
+  reel?: { from: Vector3; scale: number }
   rubbed: number
   start: number
   power: number
@@ -122,7 +137,41 @@ export class Throws {
   private anchors = new Anchors()
   private hold?: Held
   private flying: Airborne[] = []
-  private blueprint?: Mesh
+  private blueprint?: Design
+  private library: Design[] = []
+  scale = 1
+  private silk?: {
+    cord: Silk
+    born: number
+    seen: number
+    from: Vector3
+    tip: Vector3
+    local: Vector3
+    range: number
+    pose?: Quaternion
+    normal: Vector3
+    lock?: Anchor
+    open: boolean
+    item?: Airborne
+    display?: Object3D
+  }
+  private dust?: { born: number; cloud: ReturnType<typeof disintegrate>; pose?: Quaternion }
+  get designs() {
+    return this.library
+  }
+  get selected() {
+    return this.library.indexOf(this.blueprint!)
+  }
+  get linked() {
+    return !!(this.silk?.item || this.silk?.display)
+  }
+  get effects() {
+    return {
+      items: this.flying.length,
+      web: this.silk ? (this.linked ? 'linked' : this.silk.open ? 'miss' : 'anchored') : 'off',
+      ash: !!this.dust,
+    }
+  }
   private display?: Object3D
   kind: Kind = 'ice'
   color = '#14bcec'
@@ -134,7 +183,7 @@ export class Throws {
     return !!this.hold
   }
   get active() {
-    return !!this.flying.length || !!this.display
+    return !!this.flying.length || !!this.display || !!this.silk
   }
   get hasModel() {
     return !!this.blueprint
@@ -169,7 +218,7 @@ export class Throws {
     this.bearings.set(sight?.pose, mirrored)
     this.anchors.update(source, timeMs, sight)
     this.depth.align(source, timeMs, sight)
-    this.stage.depthMask.set(this.flying.length ? this.depth.map : undefined, crop, mirror, view)
+    this.stage.depthMask.set(this.flying.length || this.silk ? this.depth.map : undefined, crop, mirror, view)
     this.stage.depthMask.turn(this.bearings.since(this.depth.pose))
     this.stage.up.copy(this.bearings.up ?? vertical)
     if (this.refraction && (this.hold?.water || this.flying.some((p) => p.water)))
@@ -198,15 +247,33 @@ export class Throws {
     return new Water(this.refraction)
   }
   private custom() {
-    const saved = this.blueprint!
+    const saved = this.blueprint!.mesh
     return new Mesh(saved.geometry.clone(), (saved.material as MeshStandardMaterial).clone())
   }
   create(solid: Solid, color: string) {
-    if (this.blueprint) dispose(this.blueprint)
-    this.blueprint = new Mesh(
+    const mesh = new Mesh(
       solid.geometry,
       new MeshStandardMaterial({ color, roughness: 0.26, metalness: 0.28 }),
     )
+    const outline = (solid.profile ?? solid.hull)
+      .map((p) => (p.x * 80 + 50).toFixed(1) + ',' + (50 - p.y * 80).toFixed(1))
+      .join(' ')
+    this.library.unshift({ mesh, color, outline })
+    this.selectDesign(0)
+  }
+  selectDesign(index: number) {
+    const saved = this.library[index]
+    if (!saved) return
+    this.library.splice(index, 1)
+    this.library.unshift(saved)
+    // Keep any design that still has a physical instance in the scene.
+    while (this.library.length > 8) {
+      let i = this.library.length - 1
+      while (i > 0 && this.flying.some((p) => p.design === this.library[i])) i--
+      if (i < 1) break
+      dispose(this.library.splice(i, 1)[0].mesh)
+    }
+    this.blueprint = saved
     this.equip('custom')
   }
   async export() {
@@ -241,6 +308,7 @@ export class Throws {
     })
   }
   equip(kind: Kind) {
+    this.cut()
     this.cancel()
     this.dismiss()
     this.kind = kind
@@ -252,13 +320,26 @@ export class Throws {
   }
   begin(p: Sample) {
     this.cancel()
+    const hooked = this.silk?.item
+    const target = hooked?.model ?? this.silk?.display
+    const reel = target ? { from: target.position.clone(), scale: target.scale.x } : undefined
+    this.cut()
+    if (hooked?.design) {
+      this.blueprint = hooked.design
+      this.kind = 'custom'
+      this.flying.splice(this.flying.indexOf(hooked), 1)
+      this.retire(hooked)
+    }
     this.dismiss()
     const kind = this.kind,
-      color = this.color
+      color = kind === 'custom' ? this.blueprint!.color : this.color
     const water = kind === 'water' ? this.scoop() : undefined
     const model = kind === 'water' ? water!.root : kind === 'custom' ? this.custom() : projectile(kind, color)
     this.stage.grasp.add(model)
     this.hold = {
+      scale: this.scale,
+      design: kind === 'custom' ? this.blueprint : undefined,
+      reel,
       model,
       water,
       kind,
@@ -313,12 +394,20 @@ export class Throws {
     )
     h.center.copy(place)
     if (h.water) {
-      h.diameter = clamp(size * 1.35, 0.1, 0.19)
+      h.diameter = clamp(size * 1.35, 0.1, 0.19) * h.scale
       h.water.hold(h.center, h.diameter, h.power, dt, !!end.palm, this.bearings.up)
     } else {
       h.model.position.copy(place)
       const rise = 1 - Math.exp(-age * 13) * Math.cos(15 * age)
-      h.model.scale.setScalar(size * (0.14 + 0.86 * rise))
+      let diameter = size * h.scale * (0.14 + 0.86 * rise)
+      if (h.reel && age < 0.27) {
+        const t = 1 - (1 - age / 0.27) ** 3
+        h.center.lerp(h.reel.from, 1 - t)
+        h.center.y += 0.045 * Math.sin(t * Math.PI)
+        h.model.position.copy(h.center)
+        diameter = h.reel.scale * (1 - t) + size * h.scale * t
+      }
+      h.model.scale.setScalar(diameter)
       if (end.turn) {
         // Turn with the palm. Landmarks jitter by a few degrees at rest.
         h.palm ??= end.turn.clone().invert()
@@ -332,17 +421,8 @@ export class Throws {
         .premultiply(h.turn)
       h.diameter = h.model.scale.x
     }
-    const { view, crop, mirror } = this.stage
-    // The practice photo was taken with a level camera.
-    const captured = this.objects.pose,
-      displayed = this.bearings.pose
-    const lens = {
-      view,
-      crop,
-      mirror,
-      up: this.scenery ? vertical : this.bearings.up,
-      objectView: captured && displayed ? { captured, displayed } : undefined,
-    }
+    const { view } = this.stage
+    const lens = this.lens()
     const shot = solve(h.track, view, h.power, now, h.prediction)
     shot.aim = clearSight(shot.aim, this.hand, lens, h.center, h.diameter * 0.52)
     return resolveContact(
@@ -353,6 +433,19 @@ export class Throws {
       this.scenery ?? this.depth.map,
       this.objects.detections,
     )
+  }
+  private lens() {
+    const { view, crop, mirror } = this.stage
+    // The practice photo was taken with a level camera.
+    const captured = this.objects.pose,
+      displayed = this.bearings.pose
+    return {
+      view,
+      crop,
+      mirror,
+      up: this.scenery ? vertical : this.bearings.up,
+      objectView: captured && displayed ? { captured, displayed } : undefined,
+    }
   }
   /** Project the exact flight that would start on release, without a second smoothing delay. */
   private preview(h: Held, contact: Contact): Mark {
@@ -398,7 +491,15 @@ export class Throws {
     h.water?.release(h.center, target, duration, orientation, !open)
     const point = toSensor(aim, crop, mirror)
     const lock = this.anchors.acquire(point.x, point.y)
-    if (this.flying.length >= 4) this.retire(this.flying.shift()!)
+    // Water keeps a simulation grid and a refracting surface per impact.
+    if (h.water && this.flying.filter((item) => item.water).length >= 2)
+      this.retire(
+        this.flying.splice(
+          this.flying.findIndex((item) => item.water),
+          1,
+        )[0],
+      )
+    if (this.flying.length >= 6) this.retire(this.flying.shift()!)
     const lying = stand(new Quaternion(), orientation, up)
     const rest = lying.clone()
     let lift = 0
@@ -414,6 +515,10 @@ export class Throws {
     const shade = h.water || open ? undefined : new Shade()
     if (shade) this.stage.props.add(shade.mesh)
     this.flying.push({
+      scale: h.scale,
+      design: h.design,
+      location: h.center.clone(),
+      tracked: lock.confidence > 0.3,
       model: h.model,
       water: h.water,
       normal: orientation,
@@ -439,7 +544,173 @@ export class Throws {
     })
     return true
   }
+  private cut() {
+    const link = this.silk
+    if (!link) return
+    if (link.lock) this.anchors.release(link.lock)
+    link.cord.dispose()
+    this.silk = undefined
+  }
+  tether(origin: Point, palm: number) {
+    const link = this.silk
+    if (!link) return
+    link.seen = performance.now()
+    const v = this.stage.view
+    link.from.lerp(atDepth(origin, clamp((0.09 * v.focal) / palm, 0.24, 0.46), v), 0.56)
+  }
+  shoot({ origin, target, palm }: ShotLine) {
+    this.cut()
+    const { view, crop, mirror } = this.stage
+    const from = new Vector3().copy(atDepth(origin, clamp((0.09 * view.focal) / palm, 0.24, 0.46), view))
+    const map = this.scenery ?? this.depth.map
+    const strike = resolveContact(
+      { aim: target, depth: 1.9, duration: 0.16, spin: 0 },
+      from,
+      0.004,
+      this.lens(),
+      map,
+      this.objects.detections,
+      true,
+    )
+    const tip = new Vector3().copy(atDepth(strike.aim, strike.depth, view))
+    const normal = new Vector3().copy(strike.normal)
+    const ray = new Raycaster(new Vector3(), new Vector3().copy(atDepth(target, 1, view)).normalize())
+    let closest = Infinity,
+      item: Airborne | undefined,
+      display: Object3D | undefined
+    const local = new Vector3()
+    const test = (model: Object3D, owner?: Airborne) => {
+      if (!model.visible || model.position.z >= -0.02 || !model.scale.x) return
+      const p = fromScene(model.position, view)
+      const distance = Math.hypot(target.x - p.x, target.y - p.y)
+      const radius = (0.5 * model.scale.x * view.focal) / -model.position.z
+      if (distance > radius + Math.min(64, view.width * 0.13)) return
+      // Allow a small aiming error but never pull through a nearer wall.
+      if (
+        (strike.surface === 'depth' || strike.surface === 'object') &&
+        -model.position.z - model.scale.x * 0.5 > strike.depth + 0.12
+      )
+        return
+      model.updateMatrixWorld(true)
+      const hit = ray.intersectObject(model, false)[0]
+      const score = hit ? hit.distance : 10 + distance / Math.max(1, radius)
+      if (score >= closest) return
+      closest = score
+      item = owner
+      display = owner ? undefined : model
+      if (hit) tip.copy(hit.point)
+      else tip.copy(model.position).addScaledVector(ray.ray.direction, -model.scale.x * 0.34)
+      local.copy(model.worldToLocal(tip.clone()))
+      normal.set(0, 0, 1)
+    }
+    if (this.display) test(this.display)
+    for (const p of this.flying) if (p.design) test(p.model, p)
+    const sensor = toSensor(strike.aim, crop, mirror)
+    const lock = display || item ? undefined : this.anchors.acquire(sensor.x, sensor.y)
+    const now = performance.now()
+    const cord = new Silk()
+    this.stage.props.add(cord.root)
+    this.silk = {
+      born: now,
+      seen: now,
+      from,
+      tip,
+      local,
+      cord,
+      lock,
+      open: !!lock && strike.surface === 'open',
+      range: tip.length(),
+      pose: this.bearings.pose,
+      normal,
+      item,
+      display,
+    }
+    return this.linked
+  }
+  private animateEffects(now: number) {
+    const { view, crop, mirror } = this.stage
+    if (this.dust) {
+      const { cloud, born, pose } = this.dust
+      const age = Math.max(0, (now - born) / 1000)
+      if (age > 1.68) {
+        cloud.dispose()
+        this.dust = undefined
+      } else {
+        const turn = this.bearings.since(pose)
+        if (turn) cloud.cloud.quaternion.copy(turn)
+        cloud.update(age, this.stage.canvas.width / view.width)
+      }
+    }
+    const link = this.silk
+    if (!link) return
+    const age = Math.max(0, (now - link.born) / 1000)
+    const strength = link.open ? clamp((0.46 - age) * 6, 0, 1) : clamp((link.seen + 2500 - now) / 450, 0, 1)
+    if (!strength || age > 12) return this.cut()
+    const mesh = link.item?.model ?? link.display
+    if (mesh) mesh.localToWorld(link.tip.copy(link.local))
+    if (link.lock) {
+      const p = toScreen(link.lock, crop, mirror)
+      if (p.x < 0 || p.x > view.width || p.y < 0 || p.y > view.height) return this.cut()
+      link.tip.copy(atRange(p, link.range / clamp(link.lock.scale, 0.64, 1.8), view))
+    }
+    const turn = this.bearings.since(link.pose)
+    const n = across.copy(link.normal)
+    if (turn) n.applyQuaternion(turn)
+    link.cord.update(
+      link.from,
+      link.tip,
+      stand(turning, n, this.stage.up),
+      age,
+      view.focal,
+      strength,
+      !link.open,
+    )
+  }
+  /** Capture world-space mesh positions while the old resources are valid. */
+  dissolve() {
+    const remains: Remnant[] = []
+    const color = (item: Item) =>
+      item.kind === 'ice'
+        ? '#b1e1ff'
+        : item.water
+          ? '#76bade'
+          : item.kind === 'swirl'
+            ? '#ce9469'
+            : item.color
+    for (const p of this.flying) {
+      remains.push({
+        center: p.location,
+        radius: p.diameter * 0.77,
+        color: color(p),
+        shape: p.water ? undefined : p.model.visible ? p.model : p.hit?.root,
+      })
+    }
+    if (this.hold) {
+      const h = this.hold
+      remains.push({
+        center: h.center,
+        radius: h.diameter * 0.55,
+        color: color(h),
+        shape: h.water ? undefined : h.model,
+      })
+    }
+    if (this.display)
+      remains.push({
+        center: this.display.position,
+        radius: this.display.scale.x * 0.5,
+        color: this.blueprint!.color,
+        shape: this.display,
+      })
+    if (this.silk) remains.push({ center: this.silk.tip, radius: 0.05, color: '#ebfaff' })
+    if (!remains.length) return false
+    const cloud = disintegrate(remains, this.stage.quality.level > 1)
+    this.clear()
+    this.dust = { cloud, born: performance.now(), pose: this.bearings.pose }
+    this.stage.props.add(cloud.cloud)
+    return true
+  }
   private retire(p: Airborne) {
+    if (this.silk?.item === p) this.cut()
     this.anchors.release(p.lock)
     if (p.hit) dispose(p.hit.root)
     p.shade?.dispose()
@@ -450,6 +721,9 @@ export class Throws {
     this.hold = undefined
   }
   clear() {
+    this.cut()
+    this.dust?.cloud.dispose()
+    this.dust = undefined
     this.cancel()
     this.dismiss()
     for (const p of this.flying) this.retire(p)
@@ -462,14 +736,24 @@ export class Throws {
       const center = atDepth({ x: view.width * 0.5, y: view.height * 0.47 }, 0.55, view)
       this.display.position.copy(center)
       this.display.rotation.set(-0.15, Math.sin(now * 0.0016) * 0.87, 0.06)
-      this.display.scale.setScalar((0.55 * Math.min(view.width, view.height) * 0.29) / view.focal)
+      this.display.scale.setScalar(
+        (0.55 * Math.min(view.width, view.height) * 0.29 * this.scale) / view.focal,
+      )
     }
     if (this.scenery)
-      this.stage.depthMask.set(this.flying.length ? this.scenery : undefined, crop, mirror, view)
+      this.stage.depthMask.set(this.flying.length || this.silk ? this.scenery : undefined, crop, mirror, view)
     for (let i = this.flying.length - 1; i >= 0; i--) {
       const p = this.flying[i]
       const age = (now - p.born) / 1000 - p.duration
-      if (age >= (p.open ? 1.7 : 6)) {
+      const place = toScreen(p.lock, crop, mirror)
+      const outside = place.x < 0 || place.x > view.width || place.y < 0 || place.y > view.height
+      if (p.lock.confidence > 0.3) p.tracked = true
+      if (p.tracked && !p.pose && p.lock.confidence < 0.04) p.lost ??= now
+      else p.lost = undefined
+      if (
+        age >= (p.open ? 1.7 : impactLifetime) ||
+        (age >= 0 && (outside || (p.lost !== undefined && now - p.lost > 240)))
+      ) {
         this.retire(p)
         this.flying.splice(i, 1)
         continue
@@ -477,12 +761,16 @@ export class Throws {
       // A sensor measures how the room turned on screen. Without one, the
       // tracked patch still reveals a roll of the phone.
       const turn = this.bearings.since(p.pose) ?? rolled(p.lock.angle, mirror)
-      const place = toScreen(p.lock, crop, mirror)
       const goal = new Vector3().copy(atRange(place, p.range / clamp(p.lock.scale, 0.64, 1.8), view))
+      p.location.copy(goal)
       if (p.water) this.pour(p, age, goal, turn)
       else if (age < 0 || p.open) this.fly(p, age, goal, turn)
       else this.land(p, age, goal, turn)
+      if (p.water && age < 0)
+        p.location.copy(flight(p.from, goal, age + p.duration, p.duration, this.stage.up))
+      else if (!p.water && p.model.visible) p.location.copy(p.model.position)
     }
+    this.animateEffects(now)
     if (!this.hold) return
     const h = this.hold
     const contact = this.placeInHand(h, now)
@@ -495,7 +783,7 @@ export class Throws {
     if (age < 0.25 && this.stage.props.visible) this.landed(p.kind)
   }
   private pour(p: Airborne, age: number, goal: Vector3, turn: Quaternion) {
-    p.water!.flight(age + p.duration, goal, turn)
+    p.water!.flight(age + p.duration, goal, turn, impactLifetime)
     if (age < 0 || p.splashed || p.open) return
     p.splashed = true
     this.strike(p, age)
@@ -532,24 +820,27 @@ export class Throws {
     const normal = across.copy(p.normal).applyQuaternion(turn)
     const surface = turning.copy(turn).multiply(p.surface)
     const depth = -goal.z
-    const size = Math.max(p.diameter * 1.5, (Math.min(view.width, view.height) * 0.085 * depth) / view.focal)
+    const size = Math.max(
+      p.diameter * 1.5,
+      (Math.min(view.width, view.height) * 0.085 * depth * p.scale) / view.focal,
+    )
     if (!p.hit) {
       p.hit = contactBurst(p.kind, p.color, p.normal.dot(p.up))
       this.stage.props.add(p.hit.root)
       p.model.visible = p.kind === 'custom'
       this.strike(p, age)
-    }
+      p.hit.update(age)
+    } else if (age < 5.5 || age >= impactLifetime - 1) p.hit.update(age)
     p.hit.root.position.copy(goal)
     p.hit.root.quaternion.copy(surface)
     p.hit.root.scale.setScalar(size)
-    p.hit.update(age)
-    const fade = clamp(6 - age, 0, 1)
+    const fade = clamp(impactLifetime - age, 0, 1)
     if (p.kind !== 'custom') {
       p.shade?.set(goal, surface, normal, size * 0.66, 0, this.stage.light, 0.42 * fade)
       return
     }
     // Settle on the surface with a small, damped hop.
-    const scale = p.diameter * 1.25 * clamp(4 * (6 - age), 0, 1)
+    const scale = p.diameter * 1.25 * clamp(4 * (impactLifetime - age), 0, 1)
     const hop = 0.24 * Math.abs(Math.sin(age * 13)) * Math.exp(-age * 7)
     p.model.position.copy(goal).addScaledVector(normal, scale * (p.lift + hop))
     p.model.scale.setScalar(scale)

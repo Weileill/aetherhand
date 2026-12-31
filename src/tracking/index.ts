@@ -1,5 +1,5 @@
 import { FrameRing, copyFrame, surface } from '../camera/frames'
-import { openCamera, watchFrames } from '../camera/stream'
+import { openCamera, switchFormat, watchFrames, type Format } from '../camera/stream'
 import { recall, remember } from '../storage'
 import type { CameraFrame } from '../types'
 import type { VisionRequest, VisionReply } from './messages'
@@ -24,9 +24,26 @@ export class Tracker {
   private camera?: Awaited<ReturnType<typeof openCamera>>
   private target = 0
   private delivered = 0
+  private fullSizePreview = false
+  private setRate() {
+    if (!this.camera) return
+    const s = this.camera.track.getSettings()
+    this.target = s.frameRate ?? this.camera.fps
+    this.fullSizePreview = this.target > 50 || (s.width ?? 0) * (s.height ?? 0) > 1280 * 720
+  }
+  async setFormat(format: Format) {
+    const camera = this.camera
+    if (!camera) throw new Error('相機尚未就緒')
+    try {
+      camera.fps = await switchFormat(camera.track, this.controller.signal, format)
+      camera.applied = format
+    } finally {
+      this.setRate()
+    }
+  }
 
   private get live() {
-    return !!this.preview && (this.target > 50 || this.pace.live)
+    return !!this.preview && (this.fullSizePreview || this.pace.live)
   }
 
   constructor(
@@ -60,10 +77,11 @@ export class Tracker {
       height,
       fps: frameRate ?? this.target,
       delivered: this.delivered,
+      format: this.camera?.applied ?? 'auto',
     }
   }
 
-  async start(facing: 'user' | 'environment', hands: 1 | 2) {
+  async start(facing: 'user' | 'environment', hands: 1 | 2, format: Format = 'auto') {
     const { signal } = this.controller
     signal.throwIfAborted()
     if (this.started) throw new Error('相機已啟動。')
@@ -77,11 +95,11 @@ export class Tracker {
       const cancelled = new Promise<never>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
-      const camera = await Promise.race([openCamera(facing, signal), cancelled])
+      const camera = await Promise.race([openCamera(facing, signal, format), cancelled])
       signal.throwIfAborted()
-      const { video, track, mirrored, fps } = camera
+      const { video, track, mirrored } = camera
       this.camera = camera
-      this.target = fps
+      this.setRate()
       if (track.readyState === 'ended') throw new Error('相機已中斷，請重新開啟。')
       const frames = new FrameRing(surface)
       const context = new OffscreenCanvas(1, 1).getContext('2d', { alpha: false })
@@ -136,7 +154,7 @@ export class Tracker {
           if (pending !== undefined) {
             const { videoWidth: w, videoHeight: h } = video
             if (!w || !h) return
-            const s = fps > 50 && this.preview ? Math.min(1, 480 / Math.min(w, h)) : 1
+            const s = this.fullSizePreview && this.preview ? Math.min(1, 480 / Math.min(w, h)) : 1
             copyFrame(frames.write(pending), video, Math.round(w * s), Math.round(h * s))
             pending = undefined
           }
@@ -240,7 +258,7 @@ export class Tracker {
             if (model === this.rival) return compare(model, data.frameId, data)
             const frame = frames.finish(data.frameId)
             if (!frame) return
-            this.pace.add(data.inferenceMs, fps)
+            this.pace.add(data.inferenceMs, this.target)
             found = data.hands.length ? found + 1 : 0
             if (found) lastHandAt = frame.timeMs
             // Only slow phones need a second opinion, and only once a hand
@@ -283,7 +301,7 @@ export class Tracker {
               countPicture(now)
               // Search at about 30 Hz while empty. On acquisition and for
               // half a second after loss keep every available sample.
-              if (fps > 50 && now - lastHandAt > 500 && now - lastScanAt < 28) return
+              if (this.target > 50 && now - lastHandAt > 500 && now - lastScanAt < 28) return
             }
             lastScanAt = now
             pending = now

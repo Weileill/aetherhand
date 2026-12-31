@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { FrameRing } from '../src/camera/frames'
-import { openCamera } from '../src/camera/stream'
+import { openCamera, switchFormat } from '../src/camera/stream'
 import { matchesScene } from '../src/tracking/depth'
 
 test('a delayed scan needs a stationary view, a recent scan can tolerate a crossing hand', () => {
@@ -93,6 +93,51 @@ test.each(['fast', 'portrait', 'rotated', '30Hz', 'mismatched', 'legacy'] as con
     }
   },
 )
+
+test('auto keeps full HD, and a silent downgrade during a manual change restores the previous mode', async () => {
+  const signal = new AbortController().signal
+  let settings = { width: 1080, height: 1920, frameRate: 30 }
+  let constraints: MediaTrackConstraints = {}
+  const applyConstraints = vi.fn(async (c: MediaTrackConstraints) => {
+    constraints = c
+    const rate = (c.frameRate as ConstrainDoubleRange).exact
+    settings =
+      rate === 60
+        ? { width: 480, height: 640, frameRate: 60 }
+        : rate === 30
+          ? { width: 720, height: 1280, frameRate: 30 }
+          : { width: 1080, height: 1920, frameRate: 30 }
+  })
+  const track = {
+    applyConstraints,
+    getSettings: () => settings,
+    getConstraints: () => constraints,
+  } as unknown as MediaStreamTrack
+  await expect(switchFormat(track, signal, 'auto')).resolves.toBe(30)
+  expect(applyConstraints).toHaveBeenCalledOnce()
+  expect(settings.height).toBe(1920)
+  await expect(switchFormat(track, signal, '720-30')).resolves.toBe(30)
+  expect(settings.height).toBe(1280)
+  await expect(switchFormat(track, signal, '1080-60')).rejects.toMatchObject({ name: 'OverconstrainedError' })
+  expect(settings).toEqual({ width: 720, height: 1280, frameRate: 30 })
+})
+
+test('auto recovers a full HD format even when the camera starts in VGA', async () => {
+  let current = { width: 640, height: 480, frameRate: 30 }
+  const track = {
+    getSettings: () => current,
+    getConstraints: () => ({}),
+    applyConstraints: async (c: MediaTrackConstraints) => {
+      const width = (c.width as ConstrainULongRange).exact
+      if (!width) return
+      const frameRate = (c.frameRate as ConstrainDoubleRange).exact!
+      if (frameRate === 60) throw new DOMException('30 only', 'OverconstrainedError')
+      current = { width, height: (c.height as ConstrainULongRange).exact!, frameRate }
+    },
+  } as unknown as MediaStreamTrack
+  await switchFormat(track, new AbortController().signal, 'auto')
+  expect(current).toEqual({ width: 1920, height: 1080, frameRate: 30 })
+})
 
 test('permission granted after dismissal immediately closes the camera without starting video', async () => {
   const controller = new AbortController()

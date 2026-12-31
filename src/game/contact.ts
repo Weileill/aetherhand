@@ -185,6 +185,7 @@ export function resolveContact(
   lens: Lens,
   map?: DepthMap,
   objects: readonly Detection[] = [],
+  straight = false,
 ): Contact {
   const { view, crop, mirror } = lens
   const box = subject(shot.aim, objects, lens)
@@ -220,7 +221,14 @@ export function resolveContact(
   let earlier: Contact | undefined
   for (let i = 4; i <= 29; i++) {
     const t = (duration * i) / 32
-    const at = flight(from, target, t, duration, lens.up)
+    const u = i / 32
+    const at = straight
+      ? {
+          x: from.x + (target.x - from.x) * u,
+          y: from.y + (target.y - from.y) * u,
+          z: from.z + (target.z - from.z) * u,
+        }
+      : flight(from, target, t, duration, lens.up)
     const screen = fromScene(at, view)
     const pixel = toSensor(screen, crop, mirror)
     const d = sampleDepth(map, pixel)

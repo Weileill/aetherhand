@@ -17,7 +17,7 @@ export interface Finger {
 
 const PINCH = 0.25
 const RELEASE = 0.4
-type Interaction = 'throw' | 'tool'
+type Interaction = 'throw' | 'tool' | 'make'
 
 // During a forward flick the fingertips can overlap in projection as the
 // thumb rolls past the index. Require a coordinated wrist lift, hand speed
@@ -106,7 +106,8 @@ export class GestureEngine {
   private tracker = new HandTracker()
   private swipe = new UpSwipe()
   private owner: number | null = null
-  private holding: 'precision' | 'relaxed' | 'throw' | null = null
+  private holding: 'precision' | 'relaxed' | 'throw' | 'make' | null = null
+  private releaseSince = Infinity
   private rearmGap = 0
   private lostThrowAt = Infinity
   private nearSince = Infinity
@@ -139,6 +140,7 @@ export class GestureEngine {
   }
 
   private resetGrip() {
+    this.releaseSince = Infinity
     this.clearApproach()
     // Losing sight of the follow-through must not clear the release guard.
     this.openAt = -Infinity
@@ -152,6 +154,15 @@ export class GestureEngine {
     if (open) this.openAt = time
     if (gap >= this.rearmGap) this.rearmGap = 0
 
+    if (this.holding === 'make') {
+      // Require a sustained open hand. The midpoint jumps sideways during
+      // separation, so stop sampling the outline while release is pending.
+      if (gap < 0.61 || (span < 0.4 && gap < 0.75)) this.releaseSince = Infinity
+      else this.releaseSince = Math.min(time, this.releaseSince)
+      if (time - this.releaseSince < 78) return null
+      this.releaseSince = Infinity
+      return this.release(time, false)
+    }
     if (this.holding) {
       while (this.history.length && time - this.history[0].time > 290) this.history.shift()
       const flick = this.holding === 'throw' && pushed(this.history, hand)
@@ -169,6 +180,25 @@ export class GestureEngine {
       if (time - this.thrownAt < 240) return null
       if (!open && (!hand.opposed || hand.thumbOffset < 0.17) && time - this.thrownAt < 1050) return null
       this.thrownAt = -Infinity
+    }
+    if (mode === 'make') {
+      // In a side view, even touching fingers can have an estimated 3D
+      // separation of half a palm. Require a sustained, opposed grip then.
+      const relaxed = gap > 0.38
+      if (
+        gap > 0.56 ||
+        span > 0.55 ||
+        this.rearmGap ||
+        (gap > 0.27 && !hand.opposed) ||
+        (relaxed && span < 0.14)
+      ) {
+        this.clearApproach()
+        return null
+      }
+      this.nearSince = Math.min(this.nearSince, time)
+      if (++this.nearSamples < 2 || time - this.nearSince < (relaxed ? 75 : 32)) return null
+      this.holding = 'make'
+      return 'down'
     }
     const throwing = mode === 'throw'
     if (this.rearmGap) {
@@ -217,12 +247,19 @@ export class GestureEngine {
     mode: Interaction = 'tool',
   ): Finger {
     const holding = this.holding === 'throw'
-    const hand = this.tracker.update(hands, timeMs, width, height, holding ? 190 : 120, holding)
+    const hand = this.tracker.update(
+      hands,
+      timeMs,
+      width,
+      height,
+      holding ? 190 : this.holding === 'make' ? 230 : 120,
+      holding,
+    )
     if (!hand || (this.owner !== null && this.owner !== hand.id)) {
       const action = this.holding ? 'cancel' : null
       if (this.holding) {
         this.lostThrowAt = this.holding === 'throw' ? timeMs : Infinity
-        this.rearmGap = this.holding === 'precision' ? RELEASE : 0.66
+        this.rearmGap = this.holding === 'make' ? 0 : this.holding === 'precision' ? RELEASE : 0.66
       }
       // A fully opened hand on re-entry can rearm the next pinch, but a
       // missing sample by itself must not clear the follow-through guard.
@@ -236,6 +273,7 @@ export class GestureEngine {
     const point = hand.tip
     if (hand.time !== timeMs || hand.confidence < 0.58) {
       this.clearApproach()
+      this.releaseSince = Infinity
       this.swipe.interrupt()
       const last = this.history.at(-1)
       const motion =
@@ -266,6 +304,14 @@ export class GestureEngine {
     const pointing = hand.pointing && hand.gap >= RELEASE && !this.holding
     if (!pointing || !hand.upright || hand.gap < 0.62 || this.thrownAt !== -Infinity) this.swipe.interrupt()
     else if (this.swipe.add(point, timeMs, hand.size, width, height)) action = 'menu'
-    return { point, grip: hand.grip, palm: hand.size, pinched: !!this.holding, pointing, action }
+    return {
+      point,
+      grip: hand.grip,
+      palm: hand.size,
+      pinched: !!this.holding,
+      pointing,
+      action,
+      stale: this.releaseSince !== Infinity || undefined,
+    }
   }
 }

@@ -51,7 +51,7 @@ export function shell() {
 <header id="top">
 
   <div id="system" hidden>
-    <span id="lens"></span>
+    <button id="lens" title="相機畫質"></button>
     <span id="live" role="status" hidden>啟動中</span>
   </div>
   <nav>
@@ -84,6 +84,8 @@ export function shell() {
 <section id="hud" hidden>
   <div id="reticle" hidden aria-hidden="true"><i></i></div>
   <div id="aux">
+    <button class="glass" id="tune" aria-label="投擲設定"></button>
+    <button class="glass" id="finish" hidden>成形</button>
     <div id="palette" class="glass" hidden>
       ${colors.map((color, i) => `<button class="swatch" style="--color:${color}" aria-label="${['藍色', '粉色', '橙色', '綠色', '紫色', '白色'][i]}" aria-pressed="${i === 0}">${icon('check')}</button>`).join('')}
       <input type="range" id="size" min="2" max="24" step="1" value="7" aria-label="畫筆粗細"/>
@@ -139,6 +141,7 @@ export function showMode(mode: Tool, kind: Kind, live: boolean) {
   const mark: Icon = mode === 'throw' ? (kind === 'custom' ? 'make' : kind) : mode
   $('current').innerHTML =
     icon(mark) + '<span>' + (mode === 'throw' ? objects[kind] : names[mode]) + '</span>'
+  $('tune').hidden = mode !== 'throw'
   $('undo').hidden = mode !== 'draw'
   $('measure').hidden = mode !== 'ruler'
   $('palette').hidden = mode !== 'draw' && mode !== 'make' && !(mode === 'throw' && kind === 'ink')
@@ -158,7 +161,10 @@ export function help() {
   <p><strong>完整選單</strong>　食指上滑，指向工具後捏合。</p>
   <p><strong>投擲</strong>　拇指和食指捏出物件，搓動放大，鬆指或甩手投出。虛線圈表示目標太遠。</p>
   <p><strong>潑水</strong>　掌心朝上，手指併攏微彎，上撈後向前甩腕。</p>
-  <p><strong>造物與畫筆</strong>　捏合畫線。造物模式下畫出封閉輪廓，鬆手成形。</p>
+  <p><strong>造物</strong>　捏合畫輪廓，接近起點鬆手成形。可從端點續畫，或點「成形」補線。</p>
+  <p><strong>蛛絲</strong>　投擲時伸出拇指、食指與小指，中指及無名指彎向掌心。瞄準造物，黏住後捏合拉回。</p>
+  <p><strong>彈指</strong>　拇指扣住中指，快速彈開。場上有物件就清場，空場開選單。</p>
+  <p><strong>設定</strong>　點鏡頭名稱切換畫質。「大小」可調尺寸、選造物或觸控射絲與彈指。</p>
   <p><strong>量尺</strong>　先用已知長度校正，僅能估算同一平面。</p>
   <p><strong>拍攝</strong>　截圖含物件和筆跡，拍照只存原圖。短片最長 10 秒，無聲。</p>
   <p><strong>觸控</strong>　點左下角切換物件，底部上滑開完整選單。長按拖曳，放開投出。</p>

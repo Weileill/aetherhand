@@ -5,6 +5,7 @@ import { bounds, crossings, nearlyRound, outline, roundCorners } from './outline
 export interface Solid {
   geometry: BufferGeometry
   hull: Point[]
+  profile?: Point[]
   depth: number
   ball: boolean
 }
@@ -115,8 +116,8 @@ function extrude(cap: Vector2[], rim: Vector2[], depth: number) {
 }
 
 /** Input uses top-left screen pixels. Output uses centred, Y-up world units. */
-export function solidFromStroke(points: readonly Point[]): Solid | null {
-  const polygon = outline(points)
+export function solidFromStroke(points: readonly Point[], finish = false): Solid | null {
+  const polygon = outline(points, finish)
   if (polygon.length < 3) return null
   if (nearlyRound(polygon)) {
     const hull = Array.from({ length: 32 }, (_, i) => ({
@@ -134,5 +135,5 @@ export function solidFromStroke(points: readonly Point[]): Solid | null {
   const depth = 0.31 + 0.145 * aspect
   const geometry = extrude(cap, rim, depth)
   if (!geometry) return null
-  return { geometry, hull: convexHull(rim), depth, ball: false }
+  return { geometry, hull: convexHull(rim), profile: cap, depth, ball: false }
 }

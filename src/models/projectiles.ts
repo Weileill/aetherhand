@@ -18,6 +18,7 @@ import {
 import { block, iceMaterial, plates } from './ice'
 
 export type Kind = 'swirl' | 'ink' | 'ice' | 'custom' | 'water'
+export const impactLifetime = 45
 type Solid = Exclude<Kind, 'custom' | 'water'>
 type Impact = { root: Group; update: (age: number) => void }
 
@@ -499,11 +500,7 @@ export function contactBurst(kind: Kind, color: string, normalY = 0): Impact {
     thick = kind === 'swirl'
   const root = new Group()
   const rnd = random(Math.floor(Math.random() * 0x7fffffff))
-  const coat = ice
-    ? iceMaterial(0.1)
-    : thick
-      ? chocolate()
-      : pigment(color)
+  const coat = ice ? iceMaterial(0.1) : thick ? chocolate() : pigment(color)
   coat.transparent = true
   const splash = mesh(root, ice ? fractured(rnd) : puddle(thick, rnd), coat)
   const shadow = contactShadow(splash)
@@ -524,8 +521,8 @@ export function contactBurst(kind: Kind, color: string, normalY = 0): Impact {
   }
   const transform = new Object3D()
   function update(age: number) {
-    const fade = 1 - smooth(age - 5)
-    root.visible = age < 6
+    const fade = 1 - smooth(age - (impactLifetime - 1))
+    root.visible = age < impactLifetime
     if (!root.visible) return
     pieces.opacity = fade
     coat.opacity = fade

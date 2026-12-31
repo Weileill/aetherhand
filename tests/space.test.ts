@@ -58,6 +58,44 @@ test('the last visible point of a fast flick coincides with the impact in the re
   field.clear()
 })
 
+test('impact size follows the held scale, and old or off-screen marks release their geometry', () => {
+  const stage = {
+    view,
+    crop: { ...crop },
+    mirror: false,
+    props: new Group(),
+    grasp: new Group(),
+    up: new Vector3(0, 1, 0),
+    light: new Vector3(0, 1, 1),
+  } as unknown as Studio
+  const field = new Throws(stage, vi.fn())
+  field.kind = 'ink'
+  const throwAt = (scale: number) => {
+    field.scale = scale
+    field.begin({ x: 200, y: 480, palm: 0, time: 0 })
+    field.move({ x: 200, y: 480, palm: 0, time: 300 })
+    expect(field.release(300)).toBe(true)
+    field.update(performance.now() + 1000)
+    return stage.props.children.at(-1)!
+  }
+  const small = throwAt(0.5),
+    large = throwAt(2)
+  expect(large.scale.x / small.scale.x).toBeCloseTo(4)
+  for (let i = 0; i < 5; i++) throwAt(1)
+  expect(small.parent).toBeNull()
+  expect(large.parent).toBe(stage.props)
+  field.update(performance.now() + 41000)
+  expect(field.effects.items).toBe(6)
+  field.update(performance.now() + 46000)
+  expect(field.active).toBe(false)
+  expect(stage.props.children).toHaveLength(0)
+  throwAt(1)
+  stage.crop.x -= view.width
+  field.update(performance.now() + 1010)
+  expect(field.active).toBe(false)
+  expect(stage.props.children).toHaveLength(0)
+})
+
 describe('rotation of the phone', () => {
   test('stopping before the permission prompt closes invalidates the pending listener', async () => {
     const listen = vi.fn()

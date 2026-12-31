@@ -374,8 +374,10 @@ function follow(t: Track, image: Plane, coarse: Plane, timeMs: number, sight?: S
   t.a += da
   t.b += db
   t.lastSeen = timeMs
-  anchor.x = Math.max(0, Math.min(1, x / image.w))
-  anchor.y = Math.max(0, Math.min(1, y / image.h))
+  // The centre can leave the frame while peripheral patches are still
+  // visible. Preserve that position so a mark never sticks to the edge.
+  anchor.x = x / image.w
+  anchor.y = y / image.h
   t.pose = sight?.pose
   t.seen = { x: anchor.x, y: anchor.y }
   anchor.scale += (scale - anchor.scale) * 0.45
@@ -405,7 +407,8 @@ export class Anchors {
     if (!this.tracks.size) return
     // Optical matching needs a CPU readback. Between matches keep up
     // with a 60 Hz camera using only the latest rotation measurement.
-    if (sight && timeMs - this.sampled < 27) {
+    if (timeMs - this.sampled < 27 && (sight || this.tracks.size > 2)) {
+      if (!sight) return
       for (const t of this.tracks.values()) {
         if (!t.pose) continue
         const p = new Turn(t.pose, sight.pose, sight.sensor).at(t.seen)

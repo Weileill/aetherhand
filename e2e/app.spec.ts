@@ -116,6 +116,78 @@ test('a closed drawing becomes an equipped solid and a valid GLB', async ({ page
   await expect(item(page, 'custom')).toBeVisible()
 })
 
+test('resume a sketch, recall a landed model with silk, then snap to clear and open the menu', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => {
+    if (m.text().includes('SHADER_ERROR')) errors.push(m.text())
+  })
+  await page.goto('./?debug')
+  await page.locator('#demo').click()
+  await choose(page, 'make')
+  await trace(page, [
+    [90, 500],
+    [178, 265],
+    [255, 345],
+  ])
+  await expect(page.locator('#finish')).toBeVisible()
+  await trace(page, [
+    [251, 348],
+    [300, 536],
+    [126, 503],
+  ])
+  await expect(page.locator('#export')).toBeVisible()
+  const tune = page.locator('#tune'),
+    debug = page.locator('#debug')
+  await tune.click()
+  await page.locator('[data-scale="150"]').click()
+  await expect(page.locator('#factor-label')).toHaveText('150%')
+  await page.locator('#close').click()
+  const reticle = page.locator('#reticle')
+  const hold = async (x: number) => {
+    await page.mouse.move(x, 723)
+    await page.mouse.down()
+    await expect(reticle).toBeVisible()
+    await expect(reticle).toHaveAttribute('data-surface', 'depth')
+  }
+  await hold(130)
+  const first = (await reticle.boundingBox())!
+  await page.mouse.up()
+  await expect(debug).toContainText('items 1')
+  await choose(page, 'make')
+  await trace(page, [
+    [105, 500],
+    [208, 278],
+    [301, 515],
+    [110, 508],
+  ])
+  await expect(page.locator('#export')).toBeVisible()
+  await hold(265)
+  await page.mouse.up()
+  await expect(debug).toContainText('items 2')
+  await tune.click()
+  await expect(page.locator('[data-design]')).toHaveCount(2)
+  await page.locator('#silk').click()
+  await page.mouse.click(first.x + first.width / 2, first.y + first.height / 2)
+  await expect(page.locator('#hint')).toHaveText('長按拉回')
+  await hold(130)
+  await expect(debug).toContainText('items 1')
+  await page.mouse.up()
+  await expect(debug).toContainText('items 2')
+  await tune.click()
+  await expect(page.locator('[data-design="1"]')).toHaveAttribute('aria-pressed', 'true')
+  await page.locator('#snap').click()
+  await expect(debug).toContainText('items 0  web off  ash on')
+  await expect(page.locator('#reset')).toBeHidden()
+  await tune.click()
+  await page.locator('#snap').click()
+  await expect(page.locator('#float.snapped')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('capture keeps ink and calibration converts a second distance', async ({ page }) => {
   await page.goto('./')
   await page.locator('#demo').click()

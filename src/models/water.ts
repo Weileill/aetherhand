@@ -449,7 +449,7 @@ export class Water {
   }
 
   /** `turn` is the rotation of the scene on screen since the release. */
-  flight(age: number, at: Vector3, turn?: Quaternion) {
+  flight(age: number, at: Vector3, turn?: Quaternion, lifetime = 6) {
     if (!this.space.visible) return
     this.root.quaternion.copy(this.upright)
     if (turn) this.root.quaternion.premultiply(turn)
@@ -459,7 +459,16 @@ export class Water {
     // Optical tracking moves the entire local reference frame, rather than
     // applying an unphysical force to every droplet on every camera frame.
     this.space.position.subVectors(target, f.goal).multiplyScalar(friction(age / this.duration))
-    this.draw(age)
+    // Once the fluid settles the remaining work is a transform and a
+    // shader clock. Do not rebuild the film for each retained splash.
+    if (age >= 6 && this.settled) {
+      const u = this.pool.mesh.material.uniforms
+      u.clock.value = age - this.duration
+      u.fade.value = 1 - friction((age - this.duration - (lifetime - 1)) / 0.95)
+      return
+    }
+    this.draw(age, lifetime)
+    this.settled = age >= 6
   }
 
   private stretch(center: Vector3, axis: Vector3, r: number, halfLength: number) {
@@ -492,12 +501,13 @@ export class Water {
     }
   }
 
-  private draw(age: number) {
+  private settled = false
+  private draw(age: number, lifetime: number) {
     this.palm.mesh.visible = false
     const f = this.fluid,
       n = f.nodes.length
     const { index, geometry, point, depth, mesh } = this.sheet
-    const fade = 1 - friction((age - this.duration - (this.solid ? 4.95 : 0.4)) / 0.95)
+    const fade = 1 - friction((age - this.duration - (this.solid ? lifetime - 1 : 0.4)) / 0.95)
     this.pool.set(f.wet, Math.max(0, age - this.duration), fade)
     if (age > this.duration + 1.4) {
       mesh.visible = this.beads.visible = false

@@ -1,4 +1,7 @@
 import './ui/style.css'
+import './ui/preferences.css'
+import { cameraPanel, cameraFormat, equipment } from './ui/preferences'
+import { CastGesture, type ShotLine } from './gesture/cast'
 import type { CameraFrame, Point, Tool } from './types'
 import type { Kind } from './models/projectiles'
 import { GestureEngine } from './gesture'
@@ -47,6 +50,12 @@ if (!canvas.getContext('webgl2', { antialias: tier < 2, alpha: true, powerPrefer
 }
 const stage = new Studio(canvas, $<HTMLCanvasElement>('backdrop'), tier)
 const field = new Throws(stage, (kind) => sound.hit(kind))
+const cast = new CastGesture()
+let aiming = false
+let suppressUntil = -Infinity
+const savedScale = Number(recall('scale'))
+if (savedScale >= 50 && savedScale <= 200) field.scale = savedScale / 100
+$('tune').textContent = '大小 ' + field.scale + '×'
 const clip = new Clip(stage, pad)
 const path = new FlightPath($<HTMLCanvasElement>('path'))
 
@@ -80,6 +89,7 @@ function controls() {
   $('hud').hidden = home || screen === 'starting'
   $('loading').hidden = screen !== 'starting'
   $('flip').hidden = !live
+  $<HTMLButtonElement>('lens').disabled = !live
   buttonLabel($('flip'), facing === 'environment' ? '切換至前鏡頭' : '切換至後鏡頭')
   $('stop').hidden = home
   cameraStatus.hidden = !live
@@ -91,38 +101,51 @@ function updateActions() {
   $('calibrate').textContent = board.calibrated ? '重新校正' : '校正量尺'
   $('pixel').hidden = !board.calibrated
   $('reset').hidden =
-    mode === 'make' || (mode === 'throw' && !field.active) || (mode === 'draw' && !board.canUndo)
+    (mode === 'make' && !board.outline) ||
+    (mode === 'throw' && !field.active) ||
+    (mode === 'draw' && !board.canUndo)
+  $('finish').hidden = mode !== 'make' || !board.outline
   $('export').hidden = mode !== 'throw' || field.kind !== 'custom' || !field.hasModel
   $('freeze').textContent = frozen ? '解除定格' : '定格'
   $('freeze').setAttribute('aria-pressed', String(frozen))
 }
 function hint() {
-  const text =
-    mode === 'throw' && field.kind === 'water'
+  const text = aiming
+    ? '點選目標射絲'
+    : mode === 'throw' && field.linked
       ? tracker
-        ? field.held
-          ? '向前甩腕'
-          : '掌心朝上撈水'
-        : field.held
-          ? '放開潑水'
-          : '長按盛水'
-      : mode === 'throw'
-        ? field.held
-          ? '鬆手投出'
-          : tracker
-            ? '捏合抓取'
-            : '長按抓取'
-        : mode === 'make'
-          ? '畫出封閉輪廓'
-          : mode === 'draw'
-            ? tracker
-              ? '捏合畫線'
-              : '拖曳畫線'
-            : '連接兩點測距'
+        ? '捏合拉回'
+        : '長按拉回'
+      : mode === 'throw' && field.kind === 'water'
+        ? tracker
+          ? field.held
+            ? '向前甩腕'
+            : '掌心朝上撈水'
+          : field.held
+            ? '放開潑水'
+            : '長按盛水'
+        : mode === 'throw'
+          ? field.held
+            ? '鬆手投出'
+            : tracker
+              ? '捏合抓取'
+              : '長按抓取'
+          : mode === 'make'
+            ? board.outline
+              ? '從端點續畫或點成形'
+              : '畫出封閉輪廓'
+            : mode === 'draw'
+              ? tracker
+                ? '捏合畫線'
+                : '拖曳畫線'
+              : '連接兩點測距'
   if ($('hint').textContent !== text) $('hint').textContent = text
 }
 function show(tool: Tool) {
   cancel()
+  setAim(false)
+  cast.reset()
+  gestures.reset()
   if (tool === 'throw' && frozen) unfreeze()
   mode = tool
   board.mode = tool
@@ -143,12 +166,18 @@ function setHover(node: HTMLElement | null) {
 function visibleItems() {
   return triggerList.filter((b) => !b.hidden && b.parentElement?.id === (submenu ? 'kinds' : 'tools'))
 }
-function openMenu(kinds = false, keyboard = false) {
+function openMenu(kinds = false, keyboard = false, snap?: Point) {
   if (screen === 'home' || screen === 'starting' || dialog.open || shotTimer !== undefined || clip.busy)
     return
   cancel()
   setHover(null)
+  setAim(false)
   submenu = kinds
+  menu.classList.toggle('snapped', !!snap)
+  if (snap) {
+    menu.style.setProperty('--snap-x', snap.x + 'px')
+    menu.style.setProperty('--snap-y', snap.y + 'px')
+  }
   $('tools').hidden = kinds
   $('kinds').hidden = !kinds
   document.querySelector<HTMLElement>('[data-tool=custom]')!.hidden = !field.hasModel
@@ -156,11 +185,12 @@ function openMenu(kinds = false, keyboard = false) {
   menu.hidden = false
   $('app').classList.add('in-menu')
   if (keyboard) visibleItems()[0]?.focus({ preventScroll: true })
-  sound.open()
+  if (!snap) sound.open()
 }
 function closeMenu() {
   if (menu.hidden) return
   menu.hidden = true
+  menu.classList.remove('snapped')
   $('app').classList.remove('in-menu')
   setHover(null)
 }
@@ -203,12 +233,12 @@ function palmFrame(hand: CameraFrame['hands'][number] | undefined, t: number) {
     ring.steer(state)
     if (state.slot !== null) sound.click()
   } else if (state.event) {
-    // The fist that made the choice must not grab or scoop anything.
-    gestures.resume(t)
     ring.close()
     $('app').classList.remove('in-ring')
     if (state.event === 'select') pickRing(state.slot!)
-    // Changing tools resets the water gesture, so arm the cooldown last.
+    // A tool change resets input. Rearm last so the selection fist
+    // cannot grab, draw or scoop in the newly selected tool.
+    gestures.resume(t)
     water.wait(t + 450)
   } else if (state.phase === 'charging') ring.charge(state.origin, state.progress)
   else if (!ring.open) ring.close()
@@ -239,8 +269,55 @@ function command(key: Command) {
     show('throw')
   } else show(key)
 }
+function setAim(value: boolean) {
+  aiming = value
+  $('app').classList.toggle('shooting-silk', value)
+  $('tune').textContent = value ? '取消射絲' : '大小 ' + field.scale + '×'
+  hint()
+}
+function web(line: ShotLine) {
+  field.shoot(line)
+  sound.silk()
+  gestures.reset()
+  water.reset()
+  palmMenu.reset()
+  setAim(false)
+  updateActions()
+}
+function snap(at: Point, t: number) {
+  // In drawing and measuring tools a snap only opens the menu. Don't
+  // clear a hidden throw scene or discard the unfinished outline.
+  const cleared = mode === 'throw' && field.dissolve()
+  cancel()
+  setAim(false)
+  gestures.resume(t)
+  cast.reset(t + 430)
+  suppressUntil = t + 430
+  closeRing()
+  cursor.hidden = true
+  sound.snap(cleared)
+  navigator.vibrate?.(cleared ? [16, 26, 31] : 12)
+  if (!cleared) openMenu(false, false, at)
+  updateActions()
+  hint()
+}
+function sculpt(outline: Point[], finish = false) {
+  const solid = solidFromStroke(outline, finish)
+  if (!solid) {
+    if (finish) tip('多畫幾筆，讓輪廓有面積')
+    updateActions()
+    hint()
+    return
+  }
+  field.create(solid, board.color)
+  board.clear()
+  show('throw')
+  if (tracker) gestures.resume(performance.now())
+  sound.open()
+}
 function reset() {
   cancel()
+  setAim(false)
   if (mode === 'throw') field.clear()
   else board.clear()
   sound.click()
@@ -251,7 +328,13 @@ function sampled(p: Point, time: number, palm: number): Sample {
   return palm ? { ...p, time, palm, outward, ...palmPose } : { ...p, time, palm }
 }
 function grab(p: Point, time: number, palm: number) {
+  const linked = field.linked
   field.begin(sampled(p, time, palm))
+  if (linked) {
+    showMode(mode, field.kind, !!tracker)
+    updateActions()
+    sound.silk()
+  }
   if (field.kind === 'water') sound.fill()
   else sound.click()
   hint()
@@ -314,17 +397,7 @@ function end(source: number | 'hand', p: Point, time: number) {
     hint()
   } else {
     const outline = board.end(p)
-    if (mode === 'make' && outline) {
-      const solid = solidFromStroke(outline)
-      if (!solid) {
-        tip('試著畫大一點，讓頭尾相接')
-        return
-      }
-      field.create(solid, board.color)
-      show('throw')
-      sound.open()
-      tip('已裝備造物')
-    }
+    if (mode === 'make' && outline) sculpt(outline)
   }
   updateActions()
 }
@@ -337,6 +410,7 @@ function cancel() {
     else board.cancel()
   }
   pointer = undefined
+  if (mode === 'make') updateActions()
   hint()
 }
 function position(e: PointerEvent) {
@@ -344,6 +418,14 @@ function position(e: PointerEvent) {
 }
 pad.onpointerdown = (e) => {
   if (e.button !== 0 || pointer) return
+  if (aiming) {
+    web({
+      origin: { x: innerWidth * 0.49, y: innerHeight * 0.86 },
+      target: position(e),
+      palm: Math.min(innerWidth, innerHeight) * 0.22,
+    })
+    return
+  }
   pad.setPointerCapture(e.pointerId)
   begin(e.pointerId, position(e), e.timeStamp)
 }
@@ -381,10 +463,18 @@ function fingerFrame(incoming: CameraFrame) {
     (frame.source.width !== incoming.source.width || frame.source.height !== incoming.source.height)
   ) {
     cancel()
-    field.clear()
-    field.stopTracking()
-    board.clearMeasurement()
+    // Full-size and preview streams can carry the same field of view at
+    // different resolutions. Keep the normalized anchors in that case.
+    const before = frame.source.width / frame.source.height
+    const after = incoming.source.width / incoming.source.height
+    if (Math.abs(before / after - 1) > 0.01) {
+      field.clear()
+      field.stopTracking()
+      board.clearMeasurement()
+    }
     gestures.reset()
+    cast.reset()
+    updateActions()
   }
   frame = incoming
   const hands = stage.frame(incoming, !!incoming.live || (frozen && !still))
@@ -397,14 +487,40 @@ function fingerFrame(incoming: CameraFrame) {
     return
   }
   const t = incoming.timeMs
+  if (t < suppressUntil || aiming) return
+  const throwing = mode === 'throw' && menu.hidden
+  if (menu.hidden && !ring.open && (!pointer || (throwing && pointer.source === 'hand'))) {
+    const action = cast.update(hands[0], t, innerWidth, innerHeight)
+    if (action.snap) {
+      snap(action.snap, t)
+      return
+    }
+    if (throwing && action.web && !field.held) {
+      if (action.fire) web(action.web)
+      field.tether(action.web.origin, action.web.palm)
+      cameraStatus.textContent = field.linked ? '已黏附' : '射絲'
+    }
+    if ((throwing || mode === 'make') && action.pending && !pointer) {
+      cursor.hidden = true
+      setHover(null)
+      previous = undefined
+      return
+    }
+  } else cast.reset()
   if (palmFrame(hands[0], t)) {
     cursor.hidden = true
     previous = undefined
     return
   }
-  const throwing = mode === 'throw' && menu.hidden
-  const scooping = throwing && field.kind === 'water'
-  const f = gestures.update(hands, t, innerWidth, innerHeight, throwing && !scooping ? 'throw' : 'tool')
+  const scooping = throwing && field.kind === 'water' && !field.linked
+  const making = mode === 'make' && menu.hidden
+  const f = gestures.update(
+    hands,
+    t,
+    innerWidth,
+    innerHeight,
+    throwing && !scooping ? 'throw' : making ? 'make' : 'tool',
+  )
   const p = f.point
   cursor.hidden = !p || palmMenu.busy || (throwing && (scooping ? !f.pointing || field.held : f.pinched))
   document.body.classList.toggle('tracking', !!p)
@@ -426,13 +542,7 @@ function fingerFrame(incoming: CameraFrame) {
       return
     }
     // A spread palm calls the menu. Water needs the fingers together.
-    const scoop = water.update(
-      palmMenu.busy ? undefined : hands[0],
-      t,
-      innerWidth,
-      innerHeight,
-      f.pointing,
-    )
+    const scoop = water.update(palmMenu.busy ? undefined : hands[0], t, innerWidth, innerHeight, f.pointing)
     if (scoop?.action === 'cancel') cancel()
     else if (scoop) {
       setHover(null)
@@ -468,7 +578,9 @@ function fingerFrame(incoming: CameraFrame) {
     }
     return
   }
-  const gripPoint = throwing && f.grip ? f.grip : p
+  const gripPoint = (throwing || making) && f.grip ? f.grip : p
+  if (making && f.pinched)
+    cursor.style.transform = 'translate3d(' + gripPoint.x + 'px,' + gripPoint.y + 'px,0)'
   // Joints in metres give the distance and rotation even if the palm is
   // foreshortened. The object sits at the fingertips, not at the wrist.
   let reach = f.palm
@@ -512,6 +624,7 @@ function fingerFrame(incoming: CameraFrame) {
     const chosen = hover && t - hoverAt < 240 ? hover : null
     if (chosen) {
       chosen.click()
+      gestures.resume(t)
       setHover(null)
       previous = undefined
       return
@@ -520,19 +633,16 @@ function fingerFrame(incoming: CameraFrame) {
       previous = p
       return
     }
-    begin('hand', mode === 'throw' ? gripPoint : (previous ?? p), t, reach)
+    begin('hand', mode === 'throw' || making ? gripPoint : (previous ?? p), t, reach)
   } else if (f.action === 'up') {
     if (throwing) move('hand', gripPoint, t, reach)
     end('hand', previous ?? p, t)
   } else if (hands[0]) move('hand', gripPoint, t, reach)
-  previous = p
+  previous = making && f.pinched ? gripPoint : p
 }
 
 function requestRear() {
-  modal(
-    '相機拍照',
-    '<p>開啟後，上滑選「拍照」。</p><button id="rear" class="solid">開啟後鏡頭</button>',
-  )
+  modal('相機拍照', '<p>開啟後，上滑選「拍照」。</p><button id="rear" class="solid">開啟後鏡頭</button>')
   $('rear').onclick = () => {
     dialog.close()
     void start('environment')
@@ -543,7 +653,8 @@ function stop() {
   closeMenu()
   closeRing()
   palmMenu.reset()
-  thrownAt = -Infinity
+  thrownAt = suppressUntil = -Infinity
+  cast.reset()
   cancel()
   tracker?.stop()
   tracker = undefined
@@ -629,7 +740,7 @@ async function start(side: Facing) {
   show('throw')
   controls()
   try {
-    await session.start(facing, 1)
+    await session.start(facing, 1, cameraFormat(facing))
     if (tracker !== session) return
     if (import.meta.env.PROD && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.ready.then((reg) => reg.active?.postMessage('cache-tracking'))
@@ -684,9 +795,10 @@ function countdown(recording = false) {
     if (n === 0) {
       // The hand model can use a smaller source than the preview. Capture the
       // full camera frame before cancelShot restores a frozen background.
-      const picture = !recording && frame
-        ? photo(frame.live ? { source: stage.backdrop, mirrored: false } : frame)
-        : undefined
+      const picture =
+        !recording && frame
+          ? photo(frame.live ? { source: stage.backdrop, mirrored: false } : frame)
+          : undefined
       cancelShot()
       if (recording) {
         sound.open()
@@ -731,6 +843,38 @@ $('stop').onclick = stop
 $('flip').onclick = () => void start(facing === 'user' ? 'environment' : 'user')
 $('countdown').onclick = cancelShot
 $('reset').onclick = reset
+$('finish').onclick = () => {
+  if (board.outline) sculpt(board.outline, true)
+}
+$('lens').onclick = () => {
+  if (!tracker || !frame || clip.busy || shotTimer !== undefined) return
+  cancel()
+  if (frozen) unfreeze()
+  cameraPanel(tracker, facing)
+}
+$('tune').onclick = () => {
+  if (aiming) {
+    setAim(false)
+    return
+  }
+  cancel()
+  equipment(
+    field,
+    (i) => {
+      dialog.close()
+      field.selectDesign(i)
+      show('throw')
+    },
+    () => {
+      dialog.close()
+      setAim(true)
+    },
+    () => {
+      dialog.close()
+      snap({ x: innerWidth * 0.5, y: innerHeight * 0.62 }, performance.now())
+    },
+  )
+}
 $('current').onclick = (e) => {
   openRing({ x: innerWidth / 2, y: innerHeight / 2 }, false)
   // A click by keyboard has no position.
@@ -810,6 +954,7 @@ document.addEventListener('keydown', (e) => {
     else if (shotTimer !== undefined) cancelShot()
     else if (ring.open) closeRing()
     else if (!menu.hidden) submenu ? openMenu(false, true) : closeMenu()
+    else if (aiming) setAim(false)
     else if (pointer) cancel()
     else if (mode !== 'throw') show('throw')
   }
@@ -847,9 +992,13 @@ function render(t: number) {
     gestures.resume(t)
     water.wait(t + 250)
   }
-  const active = field.active
+  const active = field.active,
+    linked = field.linked
   const mark = field.update(t)
-  if (active !== field.active) updateActions()
+  if (active !== field.active || linked !== field.linked) {
+    updateActions()
+    hint()
+  }
   reticle.hidden = !mark
   if (mark) {
     if (reticle.dataset.surface !== mark.surface) reticle.dataset.surface = mark.surface
@@ -871,6 +1020,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     const { pace, level } = stage.quality
     const hand = tracker?.status
     const { depthMs, mapped, gyro } = field.diagnostics
+    const { items, web, ash } = field.effects
     const lines = [
       `camera ${hand?.width ?? '-'}×${hand?.height ?? '-'} @ ${hand?.fps || '-'} fps  preview ${hand?.delivered || '-'} fps`,
       `render ${pace ? Math.round(1000 / pace) : '-'} fps  tier ${level}`,
@@ -878,6 +1028,7 @@ if (new URLSearchParams(location.search).has('debug')) {
       `picture ${hand?.live ? 'live' : 'locked to hand'}`,
       `depth ${depthMs.toFixed(0)} ms ${mapped ? 'ok' : '-'}`,
       `gyro ${gyro ? 'on' : 'off'}`,
+      `items ${items}  web ${web}  ash ${ash ? 'on' : 'off'}`,
     ]
     panel.textContent = lines.join('\n')
   }, 500)

@@ -110,6 +110,20 @@ test('the star keeps its valleys, and screen up is positive Y', () => {
   expect(valleyRadius).toBeLessThan(0.25)
 })
 
+test('an imperfect seam closes automatically, an unfinished outline needs explicit completion', () => {
+  const sides = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 100 },
+    { x: 0, y: 100 },
+  ]
+  expect(solidFromStroke(sides)).toBeNull()
+  assertClosed(solidFromStroke(sides, true)!)
+  assertClosed(solidFromStroke([...sides, { x: 4, y: 34 }])!)
+  assertClosed(solidFromStroke([...sides, { x: 0, y: 3 }, { x: 3, y: -34 }])!)
+  expect(solidFromStroke(sides.slice(0, 2), true)).toBeNull()
+})
+
 test('invalid, open, degenerate and ambiguous strokes produce no geometry', () => {
   const strokes: Point[][] = [
     [],

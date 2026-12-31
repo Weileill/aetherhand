@@ -144,8 +144,9 @@ function exterior(path: Vector2[]) {
   return loops[0] ?? []
 }
 
-export function outline(points: readonly Point[]) {
-  if (points.length < 4) return []
+export function outline(points: readonly Point[], finish = false) {
+  if (points.length < (finish ? 3 : 4) || points.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y)))
+    return []
   const { center, span } = bounds(points)
   if (!Number.isFinite(span) || span < 18) return []
   let path: Vector2[] = []
@@ -153,15 +154,38 @@ export function outline(points: readonly Point[]) {
     const v = new Vector2((p.x - center.x) / span, (center.y - p.y) / span)
     if (!path.length || v.distanceToSquared(path.at(-1)!) > 0.006 ** 2) path.push(v)
   }
-  if (path.length < 4 || path[0].distanceTo(path.at(-1)!) > 0.21) return []
-  // Endpoints often overshoot as the fingers open. Drop that final wobble
-  // rather than extruding a spike at the seam.
-  while (path.length > 3) {
-    const gap = path[0].distanceToSquared(path.at(-1)!)
-    if (gap > 0.018 ** 2 && gap < path[0].distanceToSquared(path.at(-2)!)) break
-    path.pop()
-    if (gap <= 0.018 ** 2) break
+  if (path.length < (finish ? 3 : 4)) return []
+  // Find the seam by distance travelled, not sample count. This also
+  // handles retracing past the start and the tail from letting go.
+  const lengthAt = [0]
+  for (let i = 1; i < path.length; i++) lengthAt.push(lengthAt[i - 1] + path[i].distanceTo(path[i - 1]))
+  const total = lengthAt.at(-1)!
+  let lo = 0,
+    hi = path.length - 1,
+    score = path[0].distanceTo(path[hi])
+  for (let i = 0; i < Math.min(96, path.length - 3) && lengthAt[i] < 0.34; i++) {
+    for (let j = path.length - 1; j > i + 2 && j > path.length - 98 && total - lengthAt[j] < 0.48; j--) {
+      const gap = path[i].distanceTo(path[j])
+      const cost = gap + 0.22 * (lengthAt[i] + total - lengthAt[j])
+      if (cost < score && gap < 0.17) {
+        lo = i
+        hi = j
+        score = cost
+      }
+    }
   }
+  path = path.slice(lo, hi + 1)
+  const gap = path[0].distanceTo(path.at(-1)!)
+  if (!finish && gap > Math.min(0.46, (lengthAt[hi] - lengthAt[lo]) * 0.2)) return []
+  if (gap < 0.02) path.pop()
+  if (path.length < 3) return []
+  if (path.length > 8)
+    path = path.filter((p, i, list) => {
+      const a = list[(i + list.length - 1) % list.length],
+        b = list[(i + 1) % list.length]
+      return a.distanceTo(b) > 0.035 || Math.min(p.distanceTo(a), p.distanceTo(b)) < 0.11
+    })
+  if (path.length < 3) return []
   if (path.length > 12) {
     for (let pass = 0; pass < 2; pass++) {
       path = path.map((p, i) => {

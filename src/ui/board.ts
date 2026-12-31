@@ -14,6 +14,16 @@ export class Board {
   mode: Tool = 'throw'
   private strokes: Line[] = []
   private current?: Line
+  private draft?: Line
+  get outline() {
+    return this.draft?.path
+  }
+  private isFragment(line: Line) {
+    return line.path.length < 3 || !line.path.some((p) => distance(p, line.path[0]) > 12)
+  }
+  private keepDraft() {
+    if (this.mode === 'make' && this.current && !this.isFragment(this.current)) this.draft = this.current
+  }
   private ends?: [Point, Point]
   private oldEnds?: [Point, Point]
   private atEnd: 0 | 1 = 1
@@ -47,7 +57,7 @@ export class Board {
     if (this.cssWidth && (w !== this.cssWidth || h !== this.cssHeight)) {
       const sx = w / this.cssWidth,
         sy = h / this.cssHeight
-      for (const line of this.strokes)
+      for (const line of this.draft ? [...this.strokes, this.draft] : this.strokes)
         for (const p of line.path) {
           p.x *= sx
           p.y *= sy
@@ -76,6 +86,7 @@ export class Board {
     this.current = undefined
     if (this.mode === 'ruler') this.clearMeasurement()
     else if (this.mode === 'draw') this.strokes = []
+    else if (this.mode === 'make') this.draft = undefined
     this.paint()
   }
   begin(p: Point) {
@@ -89,8 +100,26 @@ export class Board {
         this.atEnd = 1
         this.ends = [{ ...p }, { ...p }]
       }
-    } else
-      this.current = { path: [{ ...p }], width: this.mode === 'make' ? 6 : this.width, color: this.color }
+    } else {
+      const old = this.mode === 'make' && this.draft?.path
+      const path = [{ ...p }]
+      if (old) {
+        const a = distance(old[0], p),
+          b = distance(old.at(-1)!, p)
+        const radius = Math.max(42, Math.min(this.cssWidth, this.cssHeight) * 0.16)
+        if (Math.min(a, b) <= radius) {
+          const continued = a < b ? [...old].reverse() : old
+          // Bound a very long drawing even across many interrupted grips.
+          const partial =
+            continued.length >= 2499
+              ? continued.filter((_, i) => i % 2 === 0 || i === continued.length - 1)
+              : continued
+          if (Math.min(a, b) < 1.4) path.pop()
+          path.unshift(...partial)
+        }
+      }
+      this.current = { path, width: this.mode === 'make' ? 6 : this.width, color: this.color }
+    }
     this.paint()
   }
   drag(p: Point) {
@@ -105,6 +134,7 @@ export class Board {
   end(p: Point) {
     this.drag(p)
     const result = this.current?.path
+    this.keepDraft()
     if (this.mode === 'draw' && this.current) {
       if (this.strokes.length >= 180) this.strokes.shift()
       this.strokes.push(this.current)
@@ -116,6 +146,7 @@ export class Board {
     return result
   }
   cancel() {
+    this.keepDraft()
     if (this.mode === 'ruler') this.ends = this.oldEnds
     this.oldEnds = undefined
     this.current = undefined
@@ -189,10 +220,29 @@ export class Board {
     const c = this.ctx
     c.clearRect(0, 0, this.cssWidth, this.cssHeight)
     if (this.mode === 'draw') for (const line of this.strokes) this.line(line)
-    if (this.current) {
-      this.line(this.current)
+    // A tiny false pinch away from both endpoints should not erase the
+    // existing outline, even while the new position is being confirmed.
+    const stroke =
+      this.mode === 'make' && this.draft && (!this.current || this.isFragment(this.current))
+        ? this.draft
+        : this.current
+    if (stroke) {
+      this.line(stroke)
       if (this.mode === 'make') {
-        const p = this.current.path[0]
+        const p = stroke.path[0]
+        const last = stroke.path.at(-1)!
+        if (!this.current || (stroke.path.length > 6 && distance(p, last) < 70)) {
+          c.save()
+          c.beginPath()
+          c.moveTo(p.x, p.y)
+          c.lineTo(last.x, last.y)
+          c.setLineDash([4, 6])
+          c.strokeStyle = this.color
+          c.globalAlpha = 0.68
+          c.lineWidth = 1.5
+          c.stroke()
+          c.restore()
+        }
         c.beginPath()
         c.arc(p.x, p.y, 9, 0, Math.PI * 2)
         c.strokeStyle = this.color

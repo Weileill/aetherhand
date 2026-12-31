@@ -2,10 +2,55 @@
 export class Feedback {
   private ctx?: AudioContext
   enabled = true
+  private samples = new Map<string, AudioBuffer>()
+  private loading = false
+  private async prepare(ctx: AudioContext) {
+    if (this.loading) return
+    this.loading = true
+    await Promise.all(
+      ['snap', 'silk', 'ash'].map(async (key) => {
+        if (this.samples.has(key)) return
+        try {
+          const response = await fetch(
+            new URL(import.meta.env.BASE_URL + 'sfx/' + key + '.mp3', document.baseURI),
+          )
+          if (response.ok) this.samples.set(key, await ctx.decodeAudioData(await response.arrayBuffer()))
+        } catch {
+          /* A synthesized transient covers the first offline visit. */
+        }
+      }),
+    )
+    this.loading = false
+  }
+  private play(key: string, level: number, rate = 1, delay = 0) {
+    const ctx = this.ctx,
+      buffer = this.samples.get(key)
+    if (!this.enabled || !ctx || !buffer || document.hidden) return false
+    const src = ctx.createBufferSource(),
+      volume = ctx.createGain()
+    src.buffer = buffer
+    src.playbackRate.value = rate
+    volume.gain.value = level
+    src.connect(volume).connect(ctx.destination)
+    src.start(ctx.currentTime + delay)
+    return true
+  }
+  silk() {
+    if (!this.play('silk', 0.48)) this.noise(6800, 520, 0.29, 0.19)
+    this.pulse(360, 84, 0.05, 0.105)
+  }
+  snap(clear: boolean) {
+    if (!this.play('snap', 0.74, clear ? 1 : 1.13)) this.noise(6900, 1200, 0.42, 0.072)
+    this.pulse(149, clear ? 38 : 88, clear ? 0.21 : 0.08, clear ? 0.52 : 0.16)
+    if (clear) {
+      if (!this.play('ash', 0.22, 1, 0.043)) this.noise(3800, 180, 0.19, 1.15)
+    } else this.pulse(660, 1180, 0.034, 0.23)
+  }
   unlock() {
     if (!this.enabled || typeof AudioContext === 'undefined') return
     try {
       this.ctx ??= new AudioContext({ latencyHint: 'interactive' })
+      if (this.samples.size < 3) void this.prepare(this.ctx)
       if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {})
     } catch {
       this.enabled = false

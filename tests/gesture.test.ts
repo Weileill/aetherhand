@@ -22,7 +22,7 @@ class Replay {
   time = 0
   width = 960
   height = 720
-  mode: 'throw' | 'tool' = 'tool'
+  mode: 'throw' | 'tool' | 'make' = 'tool'
 
   hand({
     x = 420,
@@ -143,6 +143,34 @@ test('the grip follows the thumb/index midpoint while the cursor stays on the in
     expect(release.action).toBe('up')
     expect(release.grip).toBeDefined()
   }
+})
+
+test('sculpting survives a stray opening and a missed hand, then ends once on sustained release', () => {
+  const r = new Replay()
+  r.mode = 'make'
+  const pinch = { gap: 0.16 }
+  expect(r.frame(pinch).action).toBeNull()
+  expect(r.frame(pinch).action).toBe('down')
+  expect(r.frame({ gap: 0.9 })).toMatchObject({ pinched: true, stale: true, action: null })
+  expect(r.frame(pinch).stale).toBeFalsy()
+  expect(r.step([], 155)).toMatchObject({ pinched: true, stale: true, action: null })
+  expect(r.frame(pinch)).toMatchObject({ pinched: true, action: null })
+  const releases = Array.from({ length: 6 }, () => r.frame({ gap: 0.92 }).action)
+  expect(releases.filter(Boolean)).toEqual(['up'])
+})
+
+test('a sustained, side-on grip can draw without retriggering as the fingertips jitter', () => {
+  const r = new Replay()
+  r.mode = 'make'
+  const frames = [
+    0.8, 0.51, 0.89, 0.53, 0.47, 0.5, 0.48, 0.56, 0.58, 0.62, 0.51, 0.82, 0.79, 0.84, 0.83, 0.8,
+  ].map((gap) => r.frame({ gap }))
+  expect(frames.map((f) => f.action).filter(Boolean)).toEqual(['down', 'up'])
+  expect(frames[6].action).toBe('down')
+  expect(frames[10].pinched).toBe(true)
+  const behind = r.hand({ gap: 0.05 })
+  behind.world[14] = -0.043
+  for (let i = 0; i < 6; i++) expect(r.step([behind]).pinched).toBe(false)
 })
 
 test('a short dropout freezes the drag without manufacturing points or releases', () => {
