@@ -8,7 +8,7 @@ import { Tracker } from './tracking'
 import { Throws } from './game/throws'
 import { scenery } from './game/scenery'
 import { PALM, type Sample } from './game/flight'
-import { palmDistance, palmTurn } from './hand/orient'
+import { palmTurn } from './hand/orient'
 import { Feedback } from './game/sound'
 import { Studio } from './render/studio'
 import { solidFromStroke } from './sketch'
@@ -101,24 +101,24 @@ function hint() {
     mode === 'throw' && field.kind === 'water'
       ? tracker
         ? field.held
-          ? '向前甩腕，潑出掌中的水'
-          : '掌心朝上，微彎手指撈水'
+          ? '向前甩腕'
+          : '掌心朝上撈水'
         : field.held
-          ? '往目標甩動後放開'
-          : '長按盛水，拖曳放開潑出'
+          ? '放開潑水'
+          : '長按盛水'
       : mode === 'throw'
         ? field.held
-          ? '對準目標，鬆開投出'
+          ? '鬆手投出'
           : tracker
-            ? '捏合成形，搓動放大'
-            : '長按成形，放開投出'
+            ? '捏合抓取'
+            : '長按抓取'
         : mode === 'make'
-          ? '畫出封閉輪廓，鬆手成形'
+          ? '畫出封閉輪廓'
           : mode === 'draw'
             ? tracker
-              ? '捏合畫線，鬆手收筆'
-              : '按住拖曳畫線'
-            : '連接兩點，量出距離'
+              ? '捏合畫線'
+              : '拖曳畫線'
+            : '連接兩點測距'
   if ($('hint').textContent !== text) $('hint').textContent = text
 }
 function show(tool: Tool) {
@@ -188,7 +188,7 @@ function pickRing(slot: number) {
   const [key] = wheel[slot]
   closeRing()
   if (key === 'more') openMenu(false, document.activeElement?.matches(':focus-visible'))
-  else if (key === 'custom' && !field.hasModel) tip('先用「手繪造物」畫一個，這裡就能直接拿')
+  else if (key === 'custom' && !field.hasModel) tip('請先使用「手繪造物」')
   else command(key)
 }
 /** Returns true while the wheel owns the hand. */
@@ -228,7 +228,7 @@ function command(key: Command) {
     else requestRear()
   } else if (key === 'clip') {
     if (!clip.supported) {
-      tip('目前瀏覽器不支援錄影，請改用畫面截圖')
+      tip('瀏覽器不支援錄影')
       return
     }
     countdown(true)
@@ -323,7 +323,7 @@ function end(source: number | 'hand', p: Point, time: number) {
       field.create(solid, board.color)
       show('throw')
       sound.open()
-      tip('造物已裝備，再捏一次即可投擲')
+      tip('已裝備造物')
     }
   }
   updateActions()
@@ -356,7 +356,7 @@ pad.onlostpointercapture = pad.onpointercancel = (e) => {
 function unfreeze() {
   frozen = false
   board.clearMeasurement()
-  if (frame) stage.background(frame.source, frame.mirrored)
+  if (frame && !frame.live) stage.background(frame.source, frame.mirrored)
   updateActions()
 }
 $('freeze').onclick = () => {
@@ -370,7 +370,7 @@ $('freeze').onclick = () => {
   }
   frozen = true
   updateActions()
-  tip('背景已固定，手勢仍可操作')
+  tip('背景已定格')
 }
 
 function fingerFrame(incoming: CameraFrame) {
@@ -388,7 +388,7 @@ function fingerFrame(incoming: CameraFrame) {
   }
   frame = incoming
   const hands = stage.frame(incoming, !!incoming.live || (frozen && !still))
-  field.observe(incoming, mode === 'throw' && !dialog.open && !!menu.hidden)
+  const metres = field.observe(incoming, mode === 'throw' && !dialog.open && !!menu.hidden)
   if (dialog.open || shotTimer !== undefined) {
     closeRing()
     if (pointer?.source === 'hand') cancel()
@@ -438,7 +438,8 @@ function fingerFrame(incoming: CameraFrame) {
       setHover(null)
       if (scoop.action === 'fill') begin('hand', scoop.point, t, scoop.palm)
       else {
-        move('hand', scoop.point, t, scoop.palm)
+        if (scoop.predicted) field.predict(scoop.point, t)
+        else move('hand', scoop.point, t, scoop.palm)
         if (scoop.action === 'splash') end('hand', scoop.point, t)
       }
     }
@@ -460,14 +461,19 @@ function fingerFrame(incoming: CameraFrame) {
     previous = p
     return
   }
-  if (f.stale) return
+  if (f.stale) {
+    if (throwing && pointer?.source === 'hand' && f.prediction) {
+      field.predict(f.prediction, t)
+      if (f.action === 'up') end('hand', f.prediction, t)
+    }
+    return
+  }
   const gripPoint = throwing && f.grip ? f.grip : p
   // Joints in metres give the distance and rotation even if the palm is
   // foreshortened. The object sits at the fingertips, not at the wrist.
   let reach = f.palm
   palmPose = {}
-  if (hands[0]) {
-    const metres = palmDistance(hands[0], stage.view, incoming.mirrored)
+  if (throwing && hands[0]) {
     const { world } = hands[0]
     if (metres) {
       let middle = 0
@@ -525,7 +531,7 @@ function fingerFrame(incoming: CameraFrame) {
 function requestRear() {
   modal(
     '相機拍照',
-    '<p>開啟後鏡頭後，請再次上滑選擇拍照。</p><button id="rear" class="solid">開啟後鏡頭</button>',
+    '<p>開啟後，上滑選「拍照」。</p><button id="rear" class="solid">開啟後鏡頭</button>',
   )
   $('rear').onclick = () => {
     dialog.close()
@@ -587,7 +593,7 @@ async function start(side: Facing) {
         : error.name === 'NotReadableError'
           ? '鏡頭正被使用，請關閉其他相機程式再試。'
           : alt
-            ? '沒有開啟前鏡頭。你可以自行切換至其他可用鏡頭，或用照片練習。'
+            ? '可改用其他鏡頭或照片試玩。'
             : unavailable
               ? '裝置沒有可用的相機。'
               : '請檢查網路連線，並使用支援 WebGL 2、Worker 和 OffscreenCanvas 的瀏覽器。'
@@ -617,7 +623,7 @@ async function start(side: Facing) {
     if (screen === 'starting') cameraReady()
     if (frozen && !still) return
     stage.background(source, mirror)
-    if (source instanceof HTMLCanvasElement) field.follow(source, time, mirror)
+    field.follow(source, time, mirror)
   })
   tracker = session
   show('throw')
@@ -676,13 +682,18 @@ function countdown(recording = false) {
   document.body.classList.add('shooting')
   const tick = () => {
     if (n === 0) {
+      // The hand model can use a smaller source than the preview. Capture the
+      // full camera frame before cancelShot restores a frozen background.
+      const picture = !recording && frame
+        ? photo(frame.live ? { source: stage.backdrop, mirrored: false } : frame)
+        : undefined
       cancelShot()
       if (recording) {
         sound.open()
         clip.start()
-      } else if (frame) {
+      } else if (picture) {
         sound.click()
-        preview(photo(frame), true)
+        preview(picture, true)
       }
       return
     }
@@ -694,12 +705,12 @@ function countdown(recording = false) {
 }
 function calibrate() {
   if (board.px < 3) {
-    tip('請先沿著已知長度的物體畫一條線')
+    tip('請先標出已知長度')
     return
   }
   modal(
     '校正量尺',
-    `<p>剛才的線長 ${Math.round(board.px)} px，請輸入對應的實際長度。移動鏡頭或測量不同平面時請重新校正。</p>
+    `<p>移動鏡頭或更換平面後需重新校正。</p>
   <form id="scale"><label for="length">參考長度（公分）</label>
     <input id="length" type="number" inputmode="decimal" required min=".01" max="100000" step="any" placeholder="例如 10" />
     <button class="solid">套用比例</button>
@@ -830,6 +841,12 @@ function render(t: number) {
   if (screen === 'home' || t - lastRender < 10) return
   const dt = t - lastRender
   lastRender = t
+  // No hand result at all (e.g. a stalled worker) is not a release.
+  if (field.held && pointer?.source === 'hand' && frame && t - frame.timeMs > 420) {
+    cancel()
+    gestures.resume(t)
+    water.wait(t + 250)
+  }
   const active = field.active
   const mark = field.update(t)
   if (active !== field.active) updateActions()
@@ -855,6 +872,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     const hand = tracker?.status
     const { depthMs, mapped, gyro } = field.diagnostics
     const lines = [
+      `camera ${hand?.width ?? '-'}×${hand?.height ?? '-'} @ ${hand?.fps || '-'} fps  preview ${hand?.delivered || '-'} fps`,
       `render ${pace ? Math.round(1000 / pace) : '-'} fps  tier ${level}`,
       `hand ${hand?.inferenceMs.toFixed(0) ?? '-'} ms ${hand?.delegate ?? ''}${hand?.trial ? ' (testing GPU)' : ''}`,
       `picture ${hand?.live ? 'live' : 'locked to hand'}`,

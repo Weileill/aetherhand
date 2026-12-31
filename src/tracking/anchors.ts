@@ -385,21 +385,35 @@ function follow(t: Track, image: Plane, coarse: Plane, timeMs: number, sight?: S
 
 export class Anchors {
   private tracks = new Map<Anchor, Track>()
-  private source?: HTMLCanvasElement
+  private source?: HTMLCanvasElement | HTMLVideoElement
+  private sampled = -Infinity
   private time = 0
   private sight?: Sight
   private context?: CanvasRenderingContext2D
   private image = plane(0, 0)
   private coarse = plane(0, 0)
 
-  update(source: HTMLCanvasElement, timeMs: number, sight?: Sight) {
-    if (Math.min(source.width, source.height) < 16) return
+  update(source: HTMLCanvasElement | HTMLVideoElement, timeMs: number, sight?: Sight) {
+    const small =
+      'videoWidth' in source
+        ? Math.min(source.videoWidth, source.videoHeight)
+        : Math.min(source.width, source.height)
+    if (small < 16) return
     this.source = source
     this.time = timeMs
     this.sight = sight
-    // The immutable, frame-locked source remains available for acquisition.
-    // There is no camera readback while the player has no active targets.
     if (!this.tracks.size) return
+    // Optical matching needs a CPU readback. Between matches keep up
+    // with a 60 Hz camera using only the latest rotation measurement.
+    if (sight && timeMs - this.sampled < 27) {
+      for (const t of this.tracks.values()) {
+        if (!t.pose) continue
+        const p = new Turn(t.pose, sight.pose, sight.sensor).at(t.seen)
+        t.anchor.x = p?.x ?? -9
+        t.anchor.y = p?.y ?? 0.5
+      }
+      return
+    }
     this.read()
     for (const t of this.tracks.values()) follow(t, this.image, this.coarse, timeMs, sight)
   }
@@ -409,7 +423,7 @@ export class Anchors {
     y = Math.max(0, Math.min(1, y))
     const anchor = { x, y, scale: 1, confidence: 0 }
     if (!this.source) return anchor
-    if (!this.tracks.size) this.read()
+    if (this.sampled !== this.time) this.read()
     const u = x * this.image.w,
       v = y * this.image.h
     const features = featuresAt(this.image, this.coarse, u, v)
@@ -439,6 +453,7 @@ export class Anchors {
   reset() {
     this.tracks.clear()
     this.source = undefined
+    this.sampled = -Infinity
     this.sight = undefined
     this.context = undefined
     this.image = plane(0, 0)
@@ -447,9 +462,12 @@ export class Anchors {
 
   private read() {
     const source = this.source!
-    const ratio = Math.min(1, 320 / Math.max(source.width, source.height))
-    const w = Math.round((source.width * ratio) / 2) * 2
-    const h = Math.round((source.height * ratio) / 2) * 2
+    const width = 'videoWidth' in source ? source.videoWidth : source.width
+    const height = 'videoHeight' in source ? source.videoHeight : source.height
+    this.sampled = this.time
+    const ratio = Math.min(1, 320 / Math.max(width, height))
+    const w = Math.round((width * ratio) / 2) * 2
+    const h = Math.round((height * ratio) / 2) * 2
     if (w < 16 || h < 16) return
     this.context ??= document.createElement('canvas').getContext('2d', {
       willReadFrequently: true,

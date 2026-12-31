@@ -102,18 +102,23 @@ export class DepthMask {
     )
     if (map === this.last) return
     this.last = map
-    uniforms.map.value?.dispose()
-    uniforms.map.value = null
-    if (!map) return
+    let texture = uniforms.map.value
+    if (!map) {
+      texture?.dispose()
+      uniforms.map.value = null
+      return
+    }
     const { width, height, distance } = map
-    const texture = new DataTexture(
-      Float32Array.from(distance, (d) => (d ? 1 / (d * 1.18) : 0)),
-      width,
-      height,
-      RedFormat,
-      FloatType,
-    )
+    if (!texture || texture.image.width !== width || texture.image.height !== height) {
+      texture?.dispose()
+      texture = new DataTexture(new Float32Array(width * height), width, height, RedFormat, FloatType)
+      uniforms.map.value = texture
+    }
+    const pixels = texture.image.data as Float32Array
+    for (let i = 0; i < pixels.length; i++) {
+      const d = distance[i]
+      pixels[i] = d > 0 ? 1 / (d * 1.18) : 0
+    }
     texture.needsUpdate = true
-    uniforms.map.value = texture
   }
 }

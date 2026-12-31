@@ -42,6 +42,30 @@ test.each(['left', 'right'] as const)(
   },
 )
 
+test('a moving scoop coasts through blur, but only a real wrist break can release it', () => {
+  for (const casting of [false, true]) {
+    const detector = new WaterGesture()
+    for (let i = 0; i <= 10; i++) {
+      const f = Math.max(0, i - 6) / 4
+      const p = palm(-0.35 + (casting ? f * 0.52 : 0), 1.8 - (casting ? f * 0.48 : 0), 'right')
+      for (let k = 0; k < 63; k += 3) p.image[k] -= f * 0.12
+      // The fingers extend as the wrist unrolls.
+      if (casting)
+        for (const tip of [8, 12, 16, 20]) {
+          p.world[tip * 3 + 1] *= 1 + 0.18 * f
+          p.world[tip * 3 + 2] *= 1 + 0.18 * f
+        }
+      expect(detector.update(p, i * 33, 600, 600, false)?.action).not.toBe('splash')
+    }
+    const first = detector.update(undefined, 363, 600, 600, false)
+    expect(first).toMatchObject({ action: 'carry', predicted: true })
+    const second = detector.update(undefined, 398, 600, 600, false)
+    expect(second!.point.x).toBeLessThan(first!.point.x)
+    expect(second?.action).toBe(casting ? 'splash' : 'carry')
+    expect(detector.update(undefined, 555, 600, 600, false)?.action).toBe(casting ? undefined : 'cancel')
+  }
+})
+
 test('pointing and tracking loss cannot cast water', () => {
   const detector = new WaterGesture()
   const pose = palm(-0.35, 1.65, 'right')

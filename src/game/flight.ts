@@ -66,27 +66,32 @@ export function grip(p: Sample, v: View, power: number) {
   return { place: atDepth(hold, depth, v), size: (px * depth) / v.focal }
 }
 
-export function solve(samples: Sample[], v: View, power: number, now: number) {
-  const end = samples[samples.length - 1]
+export function solve(samples: Sample[], v: View, power: number, now: number, prediction?: Sample) {
+  const measured = samples[samples.length - 1]
+  const end = prediction ?? measured
   const n = Math.min(v.width, v.height)
-  const recent = samples.filter((s) => end.time - s.time <= 170)
-  const first = recent[0]
-  const dt = Math.max(48, end.time - first.time) / 1000
+  let start = samples.length - 1
+  while (start > 0 && measured.time - samples[start - 1].time <= 170) start--
+  const first = samples[start]
+  const dt = Math.max(48, measured.time - first.time) / 1000
   const decay = clamp(1 - (now - end.time - 50) / 125, 0, 1)
   // A least-squares velocity over recent samples is much less sensitive to
   // a single landmark jumping during the instant the thumb opens.
-  const mean = recent.reduce((sum, s) => sum + (s.time - end.time), 0) / recent.length
+  let mean = 0
+  for (let i = start; i < samples.length; i++) mean += samples[i].time - measured.time
+  mean /= samples.length - start
   let variance = 0,
     sx = 0,
     sy = 0
-  for (const s of recent) {
-    const t = s.time - end.time - mean
+  for (let i = start; i < samples.length; i++) {
+    const s = samples[i]
+    const t = s.time - measured.time - mean
     variance += t * t
     sx += t * (s.x - first.x)
     sy += t * (s.y - first.y)
   }
   const gain =
-    variance > 0 ? ((decay * 1000) / (variance * n)) * clamp((end.time - first.time) / 48, 0, 1) : 0
+    variance > 0 ? ((decay * 1000) / (variance * n)) * clamp((measured.time - first.time) / 48, 0, 1) : 0
   const vx = sx * gain,
     vy = sy * gain
   const push = first.palm && end.palm ? clamp((first.palm - end.palm) / first.palm / dt, 0, 3) * decay : 0

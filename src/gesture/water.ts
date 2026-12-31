@@ -1,5 +1,6 @@
 import type { RawHand, Point } from '../types'
 import { clamp } from '../game/flight'
+import { coast } from './predict'
 
 interface Palm extends Point {
   time: number
@@ -10,7 +11,12 @@ interface Palm extends Point {
   raised: number
   grouped: boolean
 }
-type Scoop = { action: 'fill' | 'carry' | 'splash' | 'cancel'; point: Point; palm: number }
+type Scoop = {
+  action: 'fill' | 'carry' | 'splash' | 'cancel'
+  point: Point
+  palm: number
+  predicted?: boolean
+}
 
 function measure(hand: RawHand, time: number, width: number, height: number): Palm | undefined {
   const { image: q, world: p } = hand
@@ -87,6 +93,39 @@ export class WaterGesture {
       const held = this.held
       this.reset()
       if (held) return { action: 'cancel', point: last, palm: last.palm }
+    }
+    if (!hand && this.held && last && this.center) {
+      const motion = coast(this.samples, (s) => s, this.center, last.palm, time)
+      if (!motion) return
+      // The hand must have begun tipping forward before it disappeared.
+      // Translation alone could be an ordinary scoop or a return stroke.
+      const cast =
+        motion.missing >= 55 &&
+        time - this.since >= 175 &&
+        last.pitch > -0.22 &&
+        this.samples.some((s) => {
+          const age = last.time - s.time
+          if (age < 60 || age > 185 || s.raised < 1.15) return false
+          const fold = s.raised - last.raised
+          const travel = Math.hypot(s.x - last.x, s.y - last.y) / s.palm
+          const tip = last.pitch - s.pitch,
+            opening = last.extension - s.extension
+          const snap = tip > 0.32 && opening > 0.11
+          const sweep = travel > 0.34 && opening > 0.31 && motion.speed > 2
+          if (last.pitch > -0.08 && fold > 0.3 && (fold * 1000) / age > 2.35 && (snap || sweep)) return true
+          if (motion.missing < 85 || fold < 0.25 || (fold * 1000) / age < 1.9) return false
+          // An interrupted snap has less rotation. Require a sustained curl
+          // together with either a forward tilt or a fast lateral sweep.
+          const previous = this.samples.at(-2)!
+          const dt = (last.time - previous.time) / 1000
+          if (previous.raised - last.raised < 1.35 * dt) return false
+          return (
+            (tip > 0.29 && opening > 0.13 && last.pitch > previous.pitch + 2.1 * dt) ||
+            (travel > 0.29 && motion.speed > 2.45 && opening > 0.14 && last.pitch > 0.12)
+          )
+        })
+      if (cast) this.wait(time + 380)
+      return { action: cast ? 'splash' : 'carry', point: motion.point, palm: last.palm, predicted: true }
     }
     if (!h || time < this.cooldown) return
     while (this.samples.length && time - this.samples[0].time > 246) this.samples.shift()

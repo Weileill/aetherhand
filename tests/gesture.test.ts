@@ -308,6 +308,43 @@ test('a tracked wrist keeps the grab alive as the tip crosses a cover crop', () 
   expect(r.frame({ y: -230, size: 240, gap: 0.8 }).action).toBe('up')
 })
 
+test.each([1000 / 60, 1000 / 30])('a moving grip coasts briefly without releasing at %f ms', (dt) => {
+  const r = new Replay()
+  r.mode = 'throw'
+  let f = r.frame({ gap: 0.15 }, dt)
+  for (let t = dt; t < 210; t += dt) f = r.frame({ x: 420 + t * 0.24, gap: 0.15 }, dt)
+  const lost = r.step([], 54)
+  expect(lost.prediction!.x).toBeGreaterThan(f.grip!.x)
+  expect(lost.point).toEqual(f.point)
+  expect(lost.action).toBeNull()
+  const coast = r.step([], 64)
+  expect(coast.prediction!.x - f.grip!.x).toBeLessThanOrEqual(40)
+  expect(coast.action).toBeNull()
+  expect(r.frame({ x: f.grip!.x, gap: 0.15 }, 22).prediction).toBeUndefined()
+  expect(r.step([], 210).action).toBe('cancel')
+})
+
+test('an interrupted, rolling pinch releases once without grabbing again on reentry', () => {
+  const r = new Replay()
+  r.mode = 'throw'
+  const sample = (n: number) => {
+    const h = r.hand({ y: 410 - n * 10, size: 100 })
+    const offset = 0.36 - n * 0.025
+    h.image[12] = h.image[24] + 0.01
+    h.image[13] = h.image[25] + (offset * 100) / r.height
+    h.world[12] = h.world[24] + 0.009
+    h.world[13] = h.world[25] + offset * 0.09
+    h.world[14] = 0
+    return h
+  }
+  for (let i = 0; i < 7; i++) r.step([sample(0)])
+  for (let i = 1; i <= 5; i++) expect(r.step([sample(i)]).action).toBeNull()
+  expect(r.step([], 30).action).toBeNull()
+  expect(r.step([], 40)).toMatchObject({ action: 'up', stale: true, pinched: false })
+  expect(r.step([], 140).action).toBeNull()
+  expect(r.step([sample(8)]).action).toBeNull()
+})
+
 test('lifting a closed grip moves it without throwing or triggering a menu', () => {
   const r = new Replay()
   r.mode = 'throw'

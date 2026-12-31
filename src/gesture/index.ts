@@ -1,4 +1,5 @@
 import { HandTracker, type Track } from '../hand'
+import { coast } from './predict'
 import type { Point, RawHand } from '../types'
 
 export interface Finger {
@@ -6,6 +7,8 @@ export interface Finger {
   /** Smoothed thumb/index midpoint in CSS pixels for holding objects. */
   grip?: Point
   stale?: boolean
+  /** Temporary position for an already held projectile only. */
+  prediction?: Point
   pinched: boolean
   action: 'down' | 'up' | 'cancel' | 'menu' | null
   pointing: boolean
@@ -15,6 +18,7 @@ export interface Finger {
 const PINCH = 0.25
 const RELEASE = 0.4
 type Interaction = 'throw' | 'tool'
+const opened = (hand: Track) => hand.gap >= 0.66 && hand.span >= 0.52
 
 // During a forward flick the fingertips can overlap in projection as the
 // thumb rolls past the index. Require a coordinated wrist lift, hand speed
@@ -30,6 +34,24 @@ function pushed(history: Track[], hand: Track) {
     if (prior.thumbOffset > 0.2 && prior.thumbOffset - hand.thumbOffset > 0.15) return true
   }
   return false
+}
+
+// A rising pinch can be lost at the peak. Allow a slightly earlier
+// release only when both the wrist lift and thumb roll were already real.
+function breakingGrip(history: Track[], last: Track, missing: number) {
+  if (last.time - history[0].time < 95) return false
+  return history.some((s) => {
+    const dt = (last.time - s.time) / 1000
+    if (dt < 0.08 || dt > 0.23) return false
+    const palm = (last.size + s.size) / 2
+    const lift = (s.grip.y - last.grip.y) / palm
+    const roll = s.thumbOffset - last.thumbOffset
+    const wrist = (s.wrist.y - last.wrist.y) / palm
+    const closing = s.span - last.span
+    if (lift <= Math.max(0.3, 2.1 * dt) || wrist <= 0.12 || s.thumbOffset <= 0.21) return false
+    // A smaller roll needs another cue, and gets an extra frame to recover.
+    return roll > 0.09 || (missing >= 85 && wrist > 0.18 && closing > 0.045 && roll > 0.055)
+  })
 }
 
 class UpSwipe {
@@ -100,6 +122,7 @@ export class GestureEngine {
     this.owner = null
     this.rearmGap = 0
     this.lostThrowAt = Infinity
+    this.thrownAt = -Infinity
     this.resetGrip()
   }
 
@@ -118,14 +141,15 @@ export class GestureEngine {
 
   private resetGrip() {
     this.clearApproach()
-    this.openAt = this.thrownAt = -Infinity
+    // Losing sight of the follow-through must not clear the release guard.
+    this.openAt = -Infinity
     this.holding = null
     this.history.length = 0
   }
 
   private interact(hand: Track, mode: Interaction): Finger['action'] {
     const { gap, span, time } = hand
-    const open = gap >= 0.66 && span >= 0.52
+    const open = opened(hand)
     if (open) this.openAt = time
     if (gap >= this.rearmGap) this.rearmGap = 0
 
@@ -137,12 +161,7 @@ export class GestureEngine {
         if (this.holding === 'throw') this.history.push(hand)
         return null
       }
-      this.holding = null
-      this.clearApproach()
-      this.history.length = 0
-      this.thrownAt = flick ? time : -Infinity
-      this.swipe.reset(time + 260)
-      return 'up'
+      return this.release(time, flick)
     }
 
     // Until the thumb returns below the index, a follow-through can look
@@ -182,6 +201,15 @@ export class GestureEngine {
     return 'down'
   }
 
+  private release(time: number, flick: boolean) {
+    this.holding = null
+    this.clearApproach()
+    this.history.length = 0
+    this.thrownAt = flick ? time : -Infinity
+    this.swipe.reset(time + 260)
+    return 'up' as const
+  }
+
   update(
     hands: RawHand[],
     timeMs: number,
@@ -196,6 +224,9 @@ export class GestureEngine {
         this.lostThrowAt = this.holding === 'throw' ? timeMs : Infinity
         this.rearmGap = this.holding === 'precision' ? RELEASE : 0.66
       }
+      // A fully opened hand on re-entry can rearm the next pinch, but a
+      // missing sample by itself must not clear the follow-through guard.
+      if (hand && opened(hand) && timeMs - this.thrownAt >= 240) this.thrownAt = -Infinity
       this.owner = null
       this.resetGrip()
       this.swipe.interrupt()
@@ -205,16 +236,29 @@ export class GestureEngine {
     const point = hand.tip
     if (hand.time !== timeMs || hand.confidence < 0.58) {
       this.clearApproach()
-      this.history.length = 0
       this.swipe.interrupt()
+      const last = this.history.at(-1)
+      const motion =
+        mode === 'throw' && this.holding === 'throw' && last
+          ? coast(this.history, (s) => s.grip, last.grip, last.size, timeMs)
+          : undefined
+      const cast =
+        motion &&
+        last &&
+        !hands.length &&
+        motion.missing >= 55 &&
+        motion.rise > 2 &&
+        breakingGrip(this.history, last, motion.missing)
+      const action = cast ? this.release(timeMs, true) : null
       return {
         point,
         stale: true,
+        prediction: motion?.point,
         grip: hand.grip,
         palm: hand.size,
         pinched: !!this.holding,
         pointing: false,
-        action: null,
+        action,
       }
     }
 

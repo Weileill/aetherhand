@@ -75,9 +75,8 @@ export function shell() {
       <img src="./mark.svg" alt="" width="96" height="96"/>
     </div>
     <h1>AETHER<span>HAND</span></h1>
-    <p class="caption">用手勢，在眼前的世界投出立體物件</p>
     <button id="start" class="solid">${icon('camera')}開啟後鏡頭</button>
-    <button id="demo">${icon('play')}用照片試玩</button>
+    <button id="demo">${icon('play')}照片試玩</button>
   </div>
   <footer><a href="https://commons.wikimedia.org/wiki/File:Sunset_in_Jiufen,_Taiwan_-_July_2023.jpg" target="_blank" rel="noopener">九份 · Jun Jie Yam</a><button id="privacy">相機與隱私</button></footer>
 </section>
@@ -145,8 +144,8 @@ export function showMode(mode: Tool, kind: Kind, live: boolean) {
   $('palette').hidden = mode !== 'draw' && mode !== 'make' && !(mode === 'throw' && kind === 'ink')
   $('size').hidden = mode !== 'draw'
   $('freeze').hidden = !live || mode === 'throw'
-  $('slide').querySelector('span')!.textContent = live ? '張開手掌開選單' : '上滑選單'
-  $('select-help').textContent = live ? '指向工具，捏合選取' : '點選工具'
+  $('slide').querySelector('span')!.textContent = live ? '張掌開選單' : '上滑開選單'
+  $('select-help').textContent = live ? '指向後捏合' : ''
   document
     .querySelectorAll<HTMLElement>('[data-tool]')
     .forEach((b) => b.setAttribute('aria-pressed', String([mode, kind].includes(b.dataset.tool as Tool))))
@@ -155,24 +154,23 @@ export function help() {
   modal(
     '手勢操作',
     `<div class="help">
-  <p><strong>掌上選單</strong>　掌心朝鏡頭，五指張開停約半秒，手掌四周會出現環形選單。手往想要的項目移一點，亮起後握拳選取。在中央握拳、把手移開或翻面都會取消。八個項目位置固定，熟了可以直接往那個方向移。</p>
-  <p><strong>食指上滑</strong>　只伸食指，其他手指收起，向上滑叫出完整選單，截圖、拍照、錄影和量尺都在這裡。指向一列，再捏合拇指和食指選取。</p>
-  <p><strong>捏合成形</strong>　拇指和食指靠攏，稍微留縫也可以。小幅搓動讓物件變大。虛線是預計的飛行路線，圓環平貼在會打中的表面上。對準後鬆指，或向前甩出。</p>
-  <p><strong>潑水</strong>　選「實景投擲」裡的「潑水」。掌心朝上，手指微彎向上撈。等掌中聚水後，手腕向前快速一甩。慢慢把手翻回來就會放掉水。</p>
-  <p><strong>手繪造物</strong>　選色，捏合畫出封閉輪廓。鬆手成形後再次捏合即可投出。離開前可將最新造物匯出為 GLB。</p>
-  <p><strong>量尺與畫筆</strong>　可定格背景再標記。量尺依已知長度校正，僅適合估算同一平面。截圖會保留標記，拍照只留下相機原圖。</p>
-  <p><strong>錄製短片</strong>　選好物件後再選錄影，倒數三秒開始。只錄畫面，最長十秒。點「停止錄影」可提前結束，切到背景會取消。</p>
-  <p><strong>觸控與滑鼠</strong>　點左下角的物件名稱開環形選單，從底部向上滑或按 ↑ 開完整選單。長按、拖曳再放開即可投擲。按 Esc 返回。</p>
-  <p>整圈代表已估出表面，四角代表辨識到物件，虛線圈代表前方太遠，丟出去會直接飛走。遠近是用單張影像和你的手掌大小估算的，初次載入期間仍可投擲。</p>
-  <p>手機詢問「動作與方向」時請允許，物件才能在你轉動手機時留在原地。純色或逆光的場景準確度較低。</p>
+  <p><strong>掌上選單</strong>　掌心朝鏡頭，五指撐開 0.4 秒。移向項目後握拳，回到中央握拳可取消。</p>
+  <p><strong>完整選單</strong>　食指上滑，指向工具後捏合。</p>
+  <p><strong>投擲</strong>　拇指和食指捏出物件，搓動放大，鬆指或甩手投出。虛線圈表示目標太遠。</p>
+  <p><strong>潑水</strong>　掌心朝上，手指併攏微彎，上撈後向前甩腕。</p>
+  <p><strong>造物與畫筆</strong>　捏合畫線。造物模式下畫出封閉輪廓，鬆手成形。</p>
+  <p><strong>量尺</strong>　先用已知長度校正，僅能估算同一平面。</p>
+  <p><strong>拍攝</strong>　截圖含物件和筆跡，拍照只存原圖。短片最長 10 秒，無聲。</p>
+  <p><strong>觸控</strong>　點左下角切換物件，底部上滑開完整選單。長按拖曳，放開投出。</p>
+  <p>允許「動作與方向」可減少轉動手機時的落點偏移。</p>
   </div>`,
   )
 }
 export function privacy() {
   modal(
     '相機與隱私',
-    `<p>按下開啟後才會要求鏡頭權限，預設使用後鏡頭。手勢、物件和相對深度都在裝置上分析，不上傳影像，不開啟麥克風。離開分頁即停止相機。</p>
-  <p>第一次實景投擲會在背景下載約 47 MB 的額外模型與運算程式。深度來自單鏡頭估算，未使用 LiDAR。</p>
+    `<p>相機經授權才開啟，離開分頁即關閉。影像在裝置上處理，不上傳，也不啟用麥克風。</p>
+  <p>首次實景投擲會下載約 47 MB。深度由單鏡頭估算，未使用 LiDAR。</p>
   <p>MediaPipe 會將效能及使用量指標傳送給 Google。<a href="https://github.com/google-ai-edge/mediapipe#privacy-notice" target="_blank" rel="noopener">查看說明</a></p>
   <p>練習背景為 Jun Jie Yam 拍攝的 <a href="https://commons.wikimedia.org/wiki/File:Sunset_in_Jiufen,_Taiwan_-_July_2023.jpg" target="_blank" rel="noopener">九份夕陽</a>，採 <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a> 授權。</p>`,
   )

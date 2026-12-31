@@ -21,6 +21,13 @@ export class Tracker {
   private readonly pace = new Pace()
   private model?: Model
   private rival?: Model
+  private camera?: MediaStreamTrack
+  private target = 0
+  private delivered = 0
+
+  private get live() {
+    return !!this.preview && (this.target > 50 || this.pace.live)
+  }
 
   constructor(
     private readonly onFrame: (frame: CameraFrame) => void,
@@ -34,8 +41,17 @@ export class Tracker {
   ) {}
 
   get status() {
-    const { ms, live } = this.pace
-    return { inferenceMs: ms, live, delegate: this.model?.delegate, trial: !!this.rival }
+    const { width, height, frameRate } = this.camera?.getSettings() ?? {}
+    return {
+      inferenceMs: this.pace.ms,
+      live: this.live,
+      delegate: this.model?.delegate,
+      trial: !!this.rival,
+      width,
+      height,
+      fps: frameRate ?? this.target,
+      delivered: this.delivered,
+    }
   }
 
   async start(facing: 'user' | 'environment', hands: 1 | 2) {
@@ -52,7 +68,9 @@ export class Tracker {
       const cancelled = new Promise<never>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
-      const { video, track, mirrored } = await Promise.race([openCamera(facing, signal), cancelled])
+      const { video, track, mirrored, fps } = await Promise.race([openCamera(facing, signal), cancelled])
+      this.camera = track
+      this.target = fps
       signal.throwIfAborted()
       if (track.readyState === 'ended') throw new Error('相機已中斷，請重新開啟。')
       const frames = new FrameRing(surface)
@@ -63,6 +81,18 @@ export class Tracker {
 
       await new Promise<void>((resolve, reject) => {
         let ready = false
+        let pending: number | undefined
+        let rateStart = performance.now(),
+          delivered = 0
+        let lastHandAt = -Infinity,
+          lastScanAt = -Infinity
+        const countPicture = (now: number) => {
+          delivered++
+          if (now - rateStart < 1000) return
+          this.delivered = Math.round((delivered * 1000) / (now - rateStart))
+          rateStart = now
+          delivered = 0
+        }
         let watchdog: number | undefined
         let found = 0
         let trial: Trial | undefined
@@ -91,6 +121,15 @@ export class Tracker {
         const dispatch = () => {
           const model = this.model
           if (!model?.ready || model.sent) return
+          // A live preview already owns the full-resolution video. Snapshot
+          // only the newest frame when the worker can actually consume it.
+          if (pending !== undefined) {
+            const { videoWidth: w, videoHeight: h } = video
+            if (!w || !h) return
+            const s = fps > 50 && this.preview ? Math.min(1, 480 / Math.min(w, h)) : 1
+            copyFrame(frames.write(pending), video, Math.round(w * s), Math.round(h * s))
+            pending = undefined
+          }
           const frame = frames.take()
           if (!frame) return
           const {
@@ -191,8 +230,9 @@ export class Tracker {
             if (model === this.rival) return compare(model, data.frameId, data)
             const frame = frames.finish(data.frameId)
             if (!frame) return
-            this.pace.add(data.inferenceMs)
+            this.pace.add(data.inferenceMs, fps)
             found = data.hands.length ? found + 1 : 0
+            if (found) lastHandAt = frame.timeMs
             // Only slow phones need a second opinion, and only once a hand
             // has been in view for a while to compare the results.
             if (!tested && found > (known === 'GPU' ? 6 : 40) && this.pace.ms > 24) challenge()
@@ -200,6 +240,7 @@ export class Tracker {
             compare(model, data.frameId, data)
             try {
               dispatch()
+              if (!this.live) countPicture(performance.now())
               this.onFrame({
                 source: frame.surface.canvas,
                 mirrored,
@@ -207,7 +248,7 @@ export class Tracker {
                 timeMs: frame.timeMs,
                 inferenceMs: data.inferenceMs,
                 hands: data.hands,
-                live: this.pace.live,
+                live: this.live,
               })
             } catch (error) {
               return fail(error)
@@ -227,9 +268,15 @@ export class Tracker {
             const now = performance.now()
             const { model } = this
             if (model?.delegate === 'GPU' && model.sent && now - model.sent > 2500) recover()
-            const target = frames.write(now)
-            copyFrame(target, video, video.videoWidth, video.videoHeight)
-            if (this.pace.live) this.preview?.(target.canvas, mirrored, now)
+            if (this.live) {
+              this.preview?.(video, mirrored, now)
+              countPicture(now)
+              // Search at about 30 Hz while empty. On acquisition and for
+              // half a second after loss keep every available sample.
+              if (fps > 50 && now - lastHandAt > 500 && now - lastScanAt < 28) return
+            }
+            lastScanAt = now
+            pending = now
             dispatch()
           } catch (error) {
             fail(error)

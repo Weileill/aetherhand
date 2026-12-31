@@ -223,13 +223,6 @@ footer button:hover {
 #entry h1 span {
   font-weight: 320;
 }
-.caption {
-  margin-top: 16px;
-  font-size: clamp(14px, 1.2vw, 18px);
-  letter-spacing: 0.16em;
-  color: #fffe;
-  text-align: center;
-}
 .solid {
   position: relative;
   font-weight: 650;
@@ -1060,9 +1053,6 @@ dialog::backdrop {
   footer {
     font-size: 11px;
   }
-  .caption {
-    letter-spacing: 0.1em;
-  }
   #entry h1 {
     font-size: 7.5vw;
     letter-spacing: 0.13em;
@@ -1098,7 +1088,6 @@ dialog::backdrop {
   #entry h1 {
     font-size: clamp(20px, 7vh, 38px);
   }
-  .caption,
   #demo {
     margin-top: 6px;
     font-size: 13px;

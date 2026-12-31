@@ -451,6 +451,38 @@ test('a hand calls the wheel, picks by direction and fist, then pinches, aims an
   expect(errors).toEqual([])
 })
 
+test('a 720p60 source stays live during slow inference and takes full-size photos', async ({ page }) => {
+  await puppet(page, { CPU: 80, GPU: 20 })
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 1280
+      canvas.height = 720
+      const ctx = canvas.getContext('2d')!
+      const stream = canvas.captureStream(60)
+      const draw = () => {
+        if (!stream.active) return
+        ctx.fillStyle = '#84624a'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        requestAnimationFrame(draw)
+      }
+      draw()
+      return stream
+    }
+  })
+  await page.goto('./?debug')
+  await expect(page.locator('#gateway p')).toHaveCount(0)
+  await page.locator('#start').click()
+  const debug = page.locator('#debug')
+  await expect(debug).toContainText('camera 1280×720 @ 60 fps')
+  await expect(debug).toContainText('picture live')
+  await expect(page.locator('#live')).toHaveText('等待手勢')
+  await choose(page, 'photo')
+  await expect(page.locator('#title')).toHaveText('相機照片')
+  const photo = await download(page, '#save')
+  expect([photo.readUInt32BE(16), photo.readUInt32BE(20)]).toEqual([1280, 720])
+})
+
 test('a slow phone keeps a fluent picture and moves the hand model to a faster GPU', async ({ page }) => {
   await puppet(page, { CPU: 95, GPU: 22 })
   await fakeRear(page)

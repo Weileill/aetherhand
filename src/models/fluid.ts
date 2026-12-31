@@ -11,29 +11,38 @@ export const CLEAR = 0,
   SPRAY = 1,
   SPENT = 2
 
+const columns = 75,
+  rows = 115
+// All splashes share the same dry substrate. Only the water state varies.
+const contact = Float32Array.from({ length: columns * rows }, (_, i) => {
+  const n = Math.sin(i * 16.937) * 19317.47
+  return n - Math.floor(n)
+})
+const channels = Float32Array.from({ length: columns * rows }, (_, i) => {
+  const x = i % columns,
+    y = Math.floor(i / columns)
+  const s = x + 1.27 * Math.sin(y * 0.19 + x * 0.22) + 0.42 * Math.cos(x * 0.37 - y * 0.29)
+  return 0.225 * Math.sin(s * 0.98 - y * 0.047) + 0.142 * Math.cos(s * 0.57 + y * 0.081)
+})
+
 /** A finite-volume layer on the actual impact plane. Advect depth and
  * momentum together, retaining a thin, pinned film behind the moving front. */
 export class Runoff {
-  readonly width = 75
-  readonly rows = 115
+  readonly width = columns
+  readonly rows = rows
   readonly dx = 0.018
   readonly right = new Vector3(1, 0, 0)
   readonly up = new Vector3(0, 1, 0)
   readonly normal = new Vector3(0, 0, 1)
   readonly center = new Vector3()
+  // One step can only carry a parcel into an adjacent cell.
+  firstRow = this.rows - 1
+  lastRow = 0
+  private left = this.width - 1
+  private rightEdge = 0
   private readonly size = this.width * this.rows
-  private readonly contact = Float32Array.from({ length: this.size }, (_, i) => {
-    const n = Math.sin(i * 16.937) * 19317.47
-    return n - Math.floor(n)
-  })
-  // Sub-cell changes in wetting angle deflect a moving front into channels.
-  // The field stays fixed in surface coordinates as the camera moves.
-  private readonly channel = Float32Array.from({ length: this.size }, (_, i) => {
-    const x = i % this.width,
-      y = Math.floor(i / this.width)
-    const s = x + 1.27 * Math.sin(y * 0.19 + x * 0.22) + 0.42 * Math.cos(x * 0.37 - y * 0.29)
-    return 0.225 * Math.sin(s * 0.98 - y * 0.047) + 0.142 * Math.cos(s * 0.57 + y * 0.081)
-  })
+  private readonly contact = contact
+  private readonly channel = channels
   height = new Float32Array(this.size)
   private mx = new Float32Array(this.size)
   private my = new Float32Array(this.size)
@@ -53,6 +62,9 @@ export class Runoff {
     this.height.fill(0)
     this.mx.fill(0)
     this.my.fill(0)
+    this.firstRow = this.rows - 1
+    this.lastRow = this.rightEdge = 0
+    this.left = this.width - 1
     this.active = false
   }
 
@@ -64,7 +76,13 @@ export class Runoff {
     this.active = true
     const u = velocity.dot(this.right),
       v = velocity.dot(this.up)
-    const base = Math.floor(y) * this.width + Math.floor(x)
+    const col = Math.floor(x),
+      row = Math.floor(y)
+    this.firstRow = Math.min(this.firstRow, row)
+    this.lastRow = Math.max(this.lastRow, row + 1)
+    this.left = Math.min(this.left, col)
+    this.rightEdge = Math.max(this.rightEdge, col + 1)
+    const base = row * this.width + col
     const fx = x % 1,
       fy = y % 1,
       h = volume / (this.dx * this.dx)
@@ -94,8 +112,13 @@ export class Runoff {
     this.depth.fill(0)
     this.px.fill(0)
     this.py.fill(0)
-    for (let row = 1; row < this.rows - 1; row++)
-      for (let col = 1; col < w - 1; col++) {
+    const pressure = (g * dt) / (2 * this.dx)
+    const top = this.firstRow,
+      bottom = this.lastRow,
+      left = this.left,
+      right = this.rightEdge
+    for (let row = top; row <= bottom; row++)
+      for (let col = left; col <= right; col++) {
         const i = row * w + col,
           h = depth[i]
         if (h <= 0) continue
@@ -106,7 +129,6 @@ export class Runoff {
         if (mobile < 1e-10) continue
         // The normal acceleration sets hydrostatic pressure. A thin film feels
         // more shear at the surface than a fast, deep rivulet (Poiseuille drag).
-        const pressure = (g * dt) / (2 * this.dx)
         const drag = 1 + dt * (4.3 + (0.000008 + this.contact[i] * 0.000029) / (h * h))
         const channel = (this.channel[i] + 0.17 * (this.contact[i] - 0.5)) * downhill * dt
         const vx = clamp(
@@ -121,6 +143,10 @@ export class Runoff {
           y = (Math.abs(vy) * dt) / this.dx
         const sx = vx > 0 ? 1 : -1,
           sy = vy > 0 ? w : -w
+        if (row === top && vy < 0 && row > 1) this.firstRow = row - 1
+        if (row === bottom && vy > 0 && row < this.rows - 2) this.lastRow = row + 1
+        if (col === left && vx < 0 && col > 1) this.left = col - 1
+        if (col === right && vx > 0 && col < w - 2) this.rightEdge = col + 1
         this.send(i, mobile * (1 - x) * (1 - y), vx, vy)
         this.send(i + sx, mobile * x * (1 - y), vx, vy)
         this.send(i + sy, mobile * y * (1 - x), vx, vy)

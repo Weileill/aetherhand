@@ -116,6 +116,14 @@ test('the occluder keeps holes open and sits slightly behind what was measured',
   expect(1 / at(0.2)).toBeGreaterThan(1.05)
   expect(1 / at(0.2)).toBeLessThan(1.3)
   expect(at(0.2) / at(0.8)).toBeCloseTo(3)
+  mask.set(
+    scene(() => 2),
+    crop,
+    false,
+    lens.view,
+  )
+  expect(mask.mesh.material.uniforms.map.value.image.data).toBe(data)
+  expect(at(0.45)).toBeCloseTo(1 / (2 * 1.18))
   mask.set(undefined, crop, false, lens.view)
   expect(mask.mesh.visible).toBe(false)
 })

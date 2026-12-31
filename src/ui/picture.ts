@@ -2,7 +2,7 @@ import type { CameraFrame } from '../types'
 import { icon } from './icons'
 import { $, modal, tip } from './shell'
 
-export function photo(frame: CameraFrame) {
+export function photo(frame: Pick<CameraFrame, 'source' | 'mirrored'>) {
   const picture = document.createElement('canvas')
   picture.width = frame.source.width
   picture.height = frame.source.height

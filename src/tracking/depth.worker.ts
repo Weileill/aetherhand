@@ -10,6 +10,13 @@ let ctx: OffscreenCanvasRenderingContext2D
 let previous: DepthMap | undefined
 let prevGreen: Uint8Array | undefined
 const calibration = new Calibration()
+// Jobs are serialized. Reuse the image-sized work buffers across scans.
+let rgb: Float32Array, distribution: Float32Array
+const channel = (mean: number, std: number) =>
+  Float32Array.from({ length: 256 }, (_, i) => (i / 255 - mean) / std)
+const red = channel(0.485, 0.229),
+  green = channel(0.456, 0.224),
+  blue = channel(0.406, 0.225)
 
 // Paint the silhouette out of the collision buffer. Include the forearm
 // behind the wrist, which otherwise becomes a near obstacle on a flick.
@@ -52,6 +59,8 @@ async function predict({ image, hand, metres, time }: Extract<DepthJob, { image:
   if (!ctx || ctx.canvas.width !== w || ctx.canvas.height !== h) {
     ctx = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true })!
     previous = undefined
+    rgb = new Float32Array(3 * w * h)
+    distribution = new Float32Array(Math.ceil((w * h) / 5))
   }
   const count = w * h
   ctx.drawImage(image, 0, 0)
@@ -61,32 +70,31 @@ async function predict({ image, hand, metres, time }: Extract<DepthJob, { image:
   for (let i = 0; i < luma.length; i++) luma[i] = thumbnail[i * 4 + 1]
   const rgba = ctx.getImageData(0, 0, w, h).data
   const ignore = hand && mask(hand, w, h)
-  const rgb = new Float32Array(3 * count)
+  const current = new Uint8Array(count)
   for (let i = 0; i < count; i++) {
-    rgb[i] = (rgba[4 * i] / 255 - 0.485) / 0.229
-    rgb[i + count] = (rgba[4 * i + 1] / 255 - 0.456) / 0.224
-    rgb[i + count * 2] = (rgba[4 * i + 2] / 255 - 0.406) / 0.225
+    current[i] = rgba[4 * i + 1]
+    rgb[i] = red[rgba[4 * i]]
+    rgb[i + count] = green[current[i]]
+    rgb[i + count * 2] = blue[rgba[4 * i + 2]]
   }
   const input = new Tensor('float32', rgb, [1, 3, h, w])
-  const outputs = await engine.run({ pixel_values: input })
+  const outputs = await engine.run({ pixel_values: input }).finally(() => input.dispose())
   const raw = outputs.predicted_depth.data as Float32Array
-  const distribution = []
+  let valid = 0
   for (let i = 0; i < count; i += 5)
-    if (!ignore?.[i * 4 + 3] && Number.isFinite(raw[i])) distribution.push(raw[i])
-  distribution.sort((a, b) => a - b)
+    if (!ignore?.[i * 4 + 3] && Number.isFinite(raw[i])) distribution[valid++] = raw[i]
   const distance = new Float32Array(count)
-  const green = new Uint8Array(count)
-  for (let i = 0; i < count; i++) green[i] = rgba[4 * i + 1]
   const old = previous && time - previous.time < 4500 ? previous.distance : undefined
-  const steady = (i: number) => old && old[i] && Math.abs(prevGreen![i] - green[i]) < 15
-  if (distribution.length > count * 0.03) {
+  const steady = (i: number) => old && old[i] && Math.abs(prevGreen![i] - current[i]) < 15
+  if (valid > count * 0.03) {
+    distribution.subarray(0, valid).sort()
     const overlap = new Overlap()
     if (old)
       for (let i = 0; i < count; i += 3)
         if (!ignore?.[i * 4 + 3] && Number.isFinite(raw[i]) && steady(i)) overlap.add(raw[i], 1 / old[i])
     const palm = hand && metres ? onPalm(raw, hand, w, h) : 0
     const fit = calibration.next(
-      distribution[Math.floor(0.968 * distribution.length)],
+      distribution[Math.floor(0.968 * valid)],
       overlap.fit(count * 0.09),
       palm ? { raw: palm, metres: metres! } : undefined,
     )
@@ -99,9 +107,8 @@ async function predict({ image, hand, metres, time }: Extract<DepthJob, { image:
       }
     }
   }
-  input.dispose()
   outputs.predicted_depth.dispose()
-  prevGreen = green
+  prevGreen = current
   previous = { width: w, height: h, time, distance, luma }
   worker.postMessage(previous)
 }

@@ -155,8 +155,8 @@ export class HandTracker {
     if (!selected) {
       this.lost = true
       if (elapsed > graceMs) this.reset()
-      // Never extrapolate the cursor. Invented positions leave stray ink and
-      // add velocity to grabbed objects when a hand exits the frame.
+      // Keep the real cursor stationary. Only the throw gestures may
+      // extrapolate a held object, and never feed that estimate back here.
       return this.primary
     }
     this.lost = false

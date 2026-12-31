@@ -22,6 +22,66 @@ test('a slow inference keeps its exact image and jumps to the latest frame', () 
   expect(ring.take()?.surface.pixels).toBe('20')
 })
 
+test.each(['fast', 'portrait', 'rotated', '30Hz', 'mismatched', 'legacy'] as const)(
+  'locks one lens to a verified 720p format or falls back without reopening it (%s)',
+  async (mode) => {
+    const controller = new AbortController()
+    const stop = vi.fn()
+    const portrait = mode === 'portrait' || mode === 'rotated'
+    const settings = {
+      facingMode: 'environment',
+      width: portrait ? 720 : 1280,
+      height: portrait ? 1280 : 720,
+      frameRate: 30,
+    }
+    const attempts: number[] = []
+    const applyConstraints = vi.fn(async (c: MediaTrackConstraints) => {
+      const fps = (c.frameRate as ConstrainDoubleRange).exact
+      if (!fps) {
+        expect(c.frameRate).toEqual({ ideal: 30, max: 30 })
+        Object.assign(settings, { width: 640, height: 480, frameRate: 25 })
+        return
+      }
+      attempts.push(fps)
+      if (mode === 'rotated') {
+        if ((c.width as ConstrainULongRange).exact !== 1280)
+          throw new DOMException('Sensor dimensions required', 'OverconstrainedError')
+        settings.frameRate = fps
+        return
+      }
+      if (mode === 'legacy' || (mode === '30Hz' && fps === 60))
+        throw new DOMException('Format not available', 'OverconstrainedError')
+      settings.width = (c.width as ConstrainULongRange).exact!
+      settings.height = (c.height as ConstrainULongRange).exact!
+      settings.frameRate = fps
+      if (mode === 'mismatched' && fps === 60) settings.width = 640
+    })
+    const track = { getSettings: () => ({ ...settings }), applyConstraints, stop }
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }))
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
+    vi.stubGlobal('document', { createElement: () => ({ play: vi.fn(), pause: vi.fn() }) })
+    try {
+      const result = await openCamera('environment', controller.signal)
+      expect(getUserMedia).toHaveBeenCalledOnce()
+      expect(getUserMedia).toHaveBeenCalledWith({
+        audio: false,
+        video: expect.objectContaining({ facingMode: { exact: 'environment' }, frameRate: { ideal: 60 } }),
+      })
+      const fast = mode === 'fast' || portrait
+      expect(attempts).toEqual(mode === 'rotated' ? [60, 60] : fast ? [60] : [60, 30])
+      expect(result.fps).toBe(fast ? 60 : mode === 'legacy' ? 25 : 30)
+      if (mode !== 'legacy') {
+        expect(settings.width).toBe(portrait ? 720 : 1280)
+        expect(settings.height).toBe(portrait ? 1280 : 720)
+      }
+      controller.abort()
+      expect(stop).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  },
+)
+
 test('permission granted after dismissal immediately closes the camera without starting video', async () => {
   const controller = new AbortController()
   const stop = vi.fn()

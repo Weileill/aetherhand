@@ -86,10 +86,15 @@ export function sampleDepth(map: DepthMap | undefined, p: Point) {
   const x = clamp(Math.floor(p.x * w), 1, w - 2),
     y = clamp(Math.floor(p.y * h), 1, h - 2)
   const i = y * w + x
-  const depths = [distance[i], distance[i + 1], distance[i - 1], distance[i + w], distance[i - w]].sort(
-    (a, b) => a - b,
-  )
-  return depths[2] / k || 0
+  // Drop the extreme neighbours. The median of five is the centre
+  // clamped to the inner pair, without a sort at every step of the arc.
+  const a = distance[i - 1],
+    b = distance[i + 1],
+    c = distance[i - w],
+    d = distance[i + w]
+  const x0 = Math.max(Math.min(a, b), Math.min(c, d))
+  const x1 = Math.min(Math.max(a, b), Math.max(c, d))
+  return clamp(distance[i], Math.min(x0, x1), Math.max(x0, x1)) / k || 0
 }
 
 // Rooms are built from floors, tables and walls. A slope estimated from a

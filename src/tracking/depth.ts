@@ -28,7 +28,7 @@ export interface View {
 
 const sizes = [280, 224, 168]
 
-// No queue. Inference runs independently of the 30 Hz hands and the renderer.
+// No queue. Depth runs independently of hand detection and the renderer.
 export class DepthCamera {
   private worker?: Worker
   private small?: OffscreenCanvasRenderingContext2D
@@ -51,7 +51,7 @@ export class DepthCamera {
   }
 
   /** Match the displayed frame, even if hand inference is several frames behind. */
-  align(source: HTMLCanvasElement, time: number, sight?: Sight) {
+  align(source: HTMLCanvasElement | HTMLVideoElement, time: number, sight?: Sight) {
     if (!this.latest) return
     try {
       this.inspect(source, time, sight)
@@ -60,7 +60,7 @@ export class DepthCamera {
     }
   }
 
-  private inspect(source: HTMLCanvasElement, time: number, sight?: Sight) {
+  private inspect(source: HTMLCanvasElement | HTMLVideoElement, time: number, sight?: Sight) {
     const map = this.latest
     if (!map) return
     if (sight && this.pose) {

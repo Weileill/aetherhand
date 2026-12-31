@@ -140,6 +140,7 @@ export class PalmMenu {
     height: number,
     allowed: boolean,
   ): PalmState {
+    if (!allowed && !this.busy && !this.spent) return idle
     const pose = hand && measure(hand, width, height)
     if (this.open) return this.steer(hand?.side === this.side ? pose : undefined, time)
     if (this.spent) {

@@ -70,6 +70,7 @@ interface Airborne extends Item {
 }
 interface Held extends Item {
   track: Sample[]
+  prediction?: Sample
   rubbed: number
   start: number
   power: number
@@ -148,13 +149,10 @@ export class Throws {
     if (scan) {
       const { view, crop } = this.stage
       const sensor = { width: crop.w, height: crop.h, focal: view.focal }
+      const metres = hands[0] && palmDistance(hands[0], sensor, false)
       this.objects.observe(source, timeMs, this.hand, sight?.pose)
-      this.depth.observe(source, timeMs, {
-        hand: hands[0],
-        metres: hands[0] && palmDistance(hands[0], sensor, false),
-        aiming: this.held,
-        sight,
-      })
+      this.depth.observe(source, timeMs, { hand: hands[0], metres, aiming: this.held, sight })
+      return metres
     }
   }
   get diagnostics() {
@@ -165,7 +163,7 @@ export class Throws {
     return pose && { pose, sensor: sensorOf(this.stage.view, this.stage.crop) }
   }
   /** Keep landed objects attached to the picture that is on display. */
-  follow(source: HTMLCanvasElement, timeMs: number, mirrored: boolean) {
+  follow(source: HTMLCanvasElement | HTMLVideoElement, timeMs: number, mirrored: boolean) {
     const { view, crop, mirror } = this.stage
     const sight = this.sight(timeMs, mirrored)
     this.bearings.set(sight?.pose, mirrored)
@@ -277,11 +275,20 @@ export class Throws {
     }
     this.placeInHand(this.hold, p.time)
   }
+  /** A missing hand may move the model briefly. It cannot add rubbing
+   * energy or become a reference point for the next measured velocity. */
+  predict(point: Point, time: number) {
+    const h = this.hold
+    const last = h?.track.at(-1)
+    if (!h || !last?.palm || time <= last.time) return
+    h.prediction = { ...last, ...point, time }
+  }
   move(sample: Sample) {
     const h = this.hold
     if (!h) return
     const last = h.track[h.track.length - 1]
     if (sample.time <= last.time) return
+    h.prediction = undefined
     const unit = Math.min(this.stage.view.width, this.stage.view.height)
     const d = Math.hypot(last.x - sample.x, last.y - sample.y)
     if (d > 0.004 * unit) h.rubbed += Math.min(0.08, d / unit)
@@ -292,7 +299,7 @@ export class Throws {
     if (h.track.length > 30) h.track.shift()
   }
   private placeInHand(h: Held, now: number) {
-    const end = h.track[h.track.length - 1]
+    const end = h.prediction ?? h.track[h.track.length - 1]
     const age = Math.max(0, (now - h.start) / 1000)
     const dt = clamp((now - h.last) / 1000, 0, 0.066)
     h.last = Math.max(h.last, now)
@@ -336,7 +343,7 @@ export class Throws {
       up: this.scenery ? vertical : this.bearings.up,
       objectView: captured && displayed ? { captured, displayed } : undefined,
     }
-    const shot = solve(h.track, view, h.power, now)
+    const shot = solve(h.track, view, h.power, now, h.prediction)
     shot.aim = clearSight(shot.aim, this.hand, lens, h.center, h.diameter * 0.52)
     return resolveContact(
       shot,

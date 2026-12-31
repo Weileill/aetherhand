@@ -62,14 +62,15 @@ export class Pace {
   private skipped = 0
   ms = 0
   live = false
-  add(inferenceMs: number) {
+  add(inferenceMs: number, fps = 20) {
     // The first runs include compilation.
     if (this.skipped < 4) {
       this.skipped++
       return
     }
     this.ms = this.ms ? this.ms + (inferenceMs - this.ms) * 0.08 : inferenceMs
-    this.live = this.ms > (this.live ? 36 : 50)
+    const budget = 1000 / Math.max(20, Math.min(30, fps))
+    this.live = this.ms > budget * (this.live ? 0.72 : 1)
   }
   reset() {
     this.skipped = this.ms = 0

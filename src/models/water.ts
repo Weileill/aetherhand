@@ -279,12 +279,16 @@ class FilmOnPlane extends Film {
     this.mesh.position.copy(wet.center)
     const { height: raw, width: w } = wet
     const d = this.filtered
-    for (let i = w; i < d.length - w; i++)
+    // One row for the filter, another for its normal. Upload just this band.
+    const begin = Math.max(1, wet.firstRow - 2) * w
+    const end = Math.min(wet.rows - 1, wet.lastRow + 3) * w
+    for (let i = begin; i < end; i++)
       d[i] = (0.56 * raw[i] + 0.11 * (raw[i - 1] + raw[i + 1] + raw[i - w] + raw[i + w])) * this.boundary[i]
-    const normals = this.geometry.getAttribute('normal')
+    const normals = this.geometry.getAttribute('normal') as BufferAttribute
     let first = d.length,
       last = 0
-    for (let i = w; i < d.length - w; i++) {
+    const s = 8.6 / wet.dx
+    for (let i = begin; i < end; i++) {
       const h = d[i]
       if (h > 0.00007) {
         first = Math.min(first, i)
@@ -292,7 +296,6 @@ class FilmOnPlane extends Film {
       }
       this.depth.setX(i, h)
       this.point.setZ(i, Math.min(0.014, h))
-      const s = 8.6 / wet.dx
       normals.setXYZ(i, (d[i - 1] - d[i + 1]) * s, (d[i - w] - d[i + w]) * s, 1)
     }
     // Skip dry rows when the wet patch occupies a fraction of the grid.
@@ -300,7 +303,11 @@ class FilmOnPlane extends Film {
     this.mesh.visible = last > 0
     const start = Math.floor(first / w) - 1
     this.geometry.setDrawRange(start * stride, Math.max(0, Math.floor(last / w) + 1 - start) * stride)
-    normals.needsUpdate = this.point.needsUpdate = this.depth.needsUpdate = true
+    for (const buffer of [this.point, this.depth, normals]) {
+      buffer.clearUpdateRanges()
+      buffer.addUpdateRange(begin * buffer.itemSize, (end - begin) * buffer.itemSize)
+      buffer.needsUpdate = true
+    }
     const u = this.mesh.material.uniforms
     u.clock.value = time
     u.fade.value = fade
@@ -438,8 +445,7 @@ export class Water {
     this.solid = solid
     this.duration = Math.max(0.1, duration)
     this.loose.fill(Infinity)
-    if (this.space.visible)
-      this.fluid.release(local(p), local(target), this.duration, local(normal), solid)
+    if (this.space.visible) this.fluid.release(local(p), local(target), this.duration, local(normal), solid)
   }
 
   /** `turn` is the rotation of the scene on screen since the release. */
