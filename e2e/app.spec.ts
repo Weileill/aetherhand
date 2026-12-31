@@ -436,18 +436,19 @@ test('a hand calls the wheel, picks by direction and fist, then pinches, aims an
   await expect(ring).toBeHidden()
 
   await act(page, { x: 0.5, y: 0.7, back: true, fingers: [0, 0.4, 1, 1, 1], pinch: true })
-  await expect(page.locator('#reticle')).toBeVisible()
-  await expect(ring).toBeHidden()
-  const drawn = () =>
+  // Read both layers together. Separate round trips can straddle a frame
+  // that loses the grip while the software renderer is catching up.
+  const aim = () =>
     page.locator('#path').evaluate((c: HTMLCanvasElement) => {
       const { data } = c.getContext('2d')!.getImageData(0, 0, c.width, c.height)
-      return data.some((v) => v > 0)
+      const reticle = document.querySelector<HTMLElement>('#reticle')!
+      return { reticle: reticle.getClientRects().length > 0, path: data.some((v) => v > 0) }
     })
-  expect(await drawn()).toBe(true)
+  await expect.poll(aim).toEqual({ reticle: true, path: true })
+  await expect(ring).toBeHidden()
   await act(page, { pinch: false, fingers: [0, 0, 0, 0, 0] })
-  await expect(page.locator('#reticle')).toBeHidden()
   await expect(page.locator('#reset')).toBeVisible()
-  await expect.poll(drawn).toBe(false)
+  await expect.poll(aim).toEqual({ reticle: false, path: false })
   expect(errors).toEqual([])
 })
 
