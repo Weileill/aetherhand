@@ -21,7 +21,7 @@ export class Tracker {
   private readonly pace = new Pace()
   private model?: Model
   private rival?: Model
-  private camera?: MediaStreamTrack
+  private camera?: Awaited<ReturnType<typeof openCamera>>
   private target = 0
   private delivered = 0
 
@@ -40,8 +40,17 @@ export class Tracker {
     ) => void,
   ) {}
 
+  /** The video keeps decoding behind a frozen ruler or drawing. Restore
+   * the latest full-size frame synchronously, even between camera callbacks. */
+  refreshPreview() {
+    if (!this.preview || !this.camera || this.camera.video.readyState < 2) return false
+    const { video, mirrored } = this.camera
+    this.preview(video, mirrored, performance.now())
+    return true
+  }
+
   get status() {
-    const { width, height, frameRate } = this.camera?.getSettings() ?? {}
+    const { width, height, frameRate } = this.camera?.track.getSettings() ?? {}
     return {
       inferenceMs: this.pace.ms,
       live: this.live,
@@ -68,10 +77,11 @@ export class Tracker {
       const cancelled = new Promise<never>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
-      const { video, track, mirrored, fps } = await Promise.race([openCamera(facing, signal), cancelled])
-      this.camera = track
-      this.target = fps
+      const camera = await Promise.race([openCamera(facing, signal), cancelled])
       signal.throwIfAborted()
+      const { video, track, mirrored, fps } = camera
+      this.camera = camera
+      this.target = fps
       if (track.readyState === 'ended') throw new Error('相機已中斷，請重新開啟。')
       const frames = new FrameRing(surface)
       const context = new OffscreenCanvas(1, 1).getContext('2d', { alpha: false })
@@ -306,6 +316,7 @@ export class Tracker {
   }
 
   stop() {
+    this.camera = undefined
     this.controller.abort()
   }
 }

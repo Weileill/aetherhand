@@ -356,7 +356,7 @@ pad.onlostpointercapture = pad.onpointercancel = (e) => {
 function unfreeze() {
   frozen = false
   board.clearMeasurement()
-  if (frame && !frame.live) stage.background(frame.source, frame.mirrored)
+  if (frame && !tracker?.refreshPreview()) stage.background(frame.source, frame.mirrored)
   updateActions()
 }
 $('freeze').onclick = () => {

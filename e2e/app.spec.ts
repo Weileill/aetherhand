@@ -202,7 +202,8 @@ test('rear camera, real tracking worker, shutter, frozen reference and offline r
     const still = await capture()
     expect((await capture()).equals(still)).toBe(true)
     await page.locator('#freeze').click()
-    expect((await capture()).equals(still)).toBe(false)
+    // A slow source may only decode its next picture after the click.
+    await expect.poll(async () => (await capture()).equals(still)).toBe(false)
   }
   if (await page.locator('#float').isHidden()) await page.keyboard.press('ArrowUp')
   await item(page, 'photo').click()
