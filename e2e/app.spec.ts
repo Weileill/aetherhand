@@ -237,6 +237,9 @@ test('rear camera, real tracking worker, shutter, frozen reference and offline r
 test('both auxiliary models run on the camera image, independent of hand tracking', async ({ page }) => {
   test.setTimeout(110000)
   await page.addInitScript(() => {
+    // Exercise real inference alongside the reduced-cost renderer used on
+    // a device that has already measured a slow GPU.
+    localStorage.setItem('aetherhand:quality', '2')
     const BackgroundWorker = window.Worker
     window.Worker = class extends BackgroundWorker {
       constructor(url: string | URL, options?: WorkerOptions) {
@@ -405,6 +408,31 @@ type Puppet = { fingers: number[]; pinch: boolean; x: number; y: number; visible
 const act = (page: Page, change: Partial<Puppet>) =>
   page.evaluate((c) => void Object.assign((window as unknown as { hand: Puppet }).hand, c), change)
 
+// A synthetic camera with a known frame rate. Chromium's default test
+// pattern runs at 20 fps and can stop delivering frames under CPU pressure.
+async function hdCamera(page: Page, fps: 30 | 60) {
+  await page.addInitScript((fps) => {
+    navigator.mediaDevices.getUserMedia = async (c) => {
+      const video = c?.video as MediaTrackConstraints
+      if (c?.audio !== false || (video.facingMode as ConstrainDOMStringParameters).exact !== 'environment')
+        throw Error('unexpected lens')
+      const canvas = document.createElement('canvas')
+      canvas.width = 1280
+      canvas.height = 720
+      const ctx = canvas.getContext('2d')!
+      const stream = canvas.captureStream(fps)
+      const draw = () => {
+        if (!stream.active) return
+        ctx.fillStyle = '#84624a'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        requestAnimationFrame(draw)
+      }
+      draw()
+      return stream
+    }
+  }, fps)
+}
+
 test('a hand calls the wheel, picks by direction and fist, then pinches, aims and throws', async ({
   page,
 }) => {
@@ -415,10 +443,13 @@ test('a hand calls the wheel, picks by direction and fist, then pinches, aims an
     if (m.text().includes('SHADER_ERROR')) errors.push(m.text())
   })
   await puppet(page)
-  await fakeRear(page)
-  await page.goto('./')
+  await hdCamera(page, 30)
+  // Keep the gesture and aim checks independent of full-screen bloom.
+  await page.addInitScript(() => localStorage.setItem('aetherhand:quality', '2'))
+  await page.goto('./?debug')
   await page.locator('#start').click()
   await expect(page.locator('#live')).toHaveText('等待手勢')
+  await expect(page.locator('#debug')).toContainText('camera 1280×720 @ 30 fps')
   const ring = page.locator('#ring')
   await act(page, { visible: true })
   await expect(ring).toHaveClass('open')
@@ -454,23 +485,7 @@ test('a hand calls the wheel, picks by direction and fist, then pinches, aims an
 
 test('a 720p60 source stays live during slow inference and takes full-size photos', async ({ page }) => {
   await puppet(page, { CPU: 80, GPU: 20 })
-  await page.addInitScript(() => {
-    navigator.mediaDevices.getUserMedia = async () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = 1280
-      canvas.height = 720
-      const ctx = canvas.getContext('2d')!
-      const stream = canvas.captureStream(60)
-      const draw = () => {
-        if (!stream.active) return
-        ctx.fillStyle = '#84624a'
-        ctx.fillRect(0, 0, canvas.width, canvas.height)
-        requestAnimationFrame(draw)
-      }
-      draw()
-      return stream
-    }
-  })
+  await hdCamera(page, 60)
   await page.goto('./?debug')
   await expect(page.locator('#gateway p')).toHaveCount(0)
   await page.locator('#start').click()

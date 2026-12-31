@@ -28,6 +28,21 @@ export interface View {
 
 const sizes = [280, 224, 168]
 
+// Fast scans have time to refresh when a hand crosses the picture. Only
+// an almost unchanged view can use a delayed scan beyond the usual limit.
+export function matchesScene(luma: Uint8Array, pixels: Uint8ClampedArray, delayed: boolean) {
+  let changed = 0,
+    difference = 0
+  for (let i = 0; i < luma.length; i++) {
+    const d = Math.abs(luma[i] - pixels[i * 4 + 1])
+    if (d > 32) changed++
+    difference += d
+  }
+  return delayed
+    ? changed <= 0.025 * luma.length && difference < 7 * luma.length
+    : changed < 0.41 * luma.length
+}
+
 // No queue. Depth runs independently of hand detection and the renderer.
 export class DepthCamera {
   private worker?: Worker
@@ -70,7 +85,8 @@ export class DepthCamera {
       return
     }
     map.warp = undefined
-    if (time - map.time > Math.max(1250, Math.min(3200, this.elapsed * 2.4 + 500))) this.fresh = false
+    const age = time - map.time
+    if (age > 6500) this.fresh = false
     else if (time - this.lastCheck >= 100) {
       // Reject an old scan after a pan or cut. Ignore the gripper moving
       // across a small area of an otherwise stable background.
@@ -78,9 +94,8 @@ export class DepthCamera {
       this.guard ??= new OffscreenCanvas(12, 16).getContext('2d', { willReadFrequently: true })!
       this.guard.drawImage(source, 0, 0, 12, 16)
       const data = this.guard.getImageData(0, 0, 12, 16).data
-      let changed = 0
-      for (let i = 0; i < map.luma.length; i++) if (Math.abs(map.luma[i] - data[i * 4 + 1]) > 32) changed++
-      this.fresh = changed < map.luma.length * 0.41
+      const delayed = age > Math.max(1250, Math.min(3200, this.elapsed * 2.4 + 500))
+      this.fresh = matchesScene(map.luma, data, delayed)
     }
   }
 

@@ -38,13 +38,17 @@ export class Quality {
   sample(dt: number) {
     // One long gap is a hidden tab or a model starting up. Several in a row
     // are a phone that cannot keep up at all.
-    if (dt > 250) {
-      this.clear()
-      if (++this.gaps < 4 || this.level >= lowest) return false
-      this.gaps = 0
-      return this.change(this.level + 1)
-    }
-    this.gaps = 0
+    if (dt >= 100) {
+      if (++this.gaps >= 3 && this.level < lowest) {
+        this.clear()
+        this.gaps = 0
+        return this.change(this.level + 1)
+      }
+      if (dt > 250) {
+        this.clear()
+        return false
+      }
+    } else this.gaps = 0
     if (this.settling) {
       this.settling--
       return false

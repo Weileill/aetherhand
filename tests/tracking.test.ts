@@ -1,6 +1,18 @@
 import { expect, test, vi } from 'vitest'
 import { FrameRing } from '../src/camera/frames'
 import { openCamera } from '../src/camera/stream'
+import { matchesScene } from '../src/tracking/depth'
+
+test('a delayed scan needs a stationary view, a recent scan can tolerate a crossing hand', () => {
+  const luma = new Uint8Array(192).fill(115)
+  const image = new Uint8ClampedArray(luma.length * 4).fill(118)
+  expect(matchesScene(luma, image, true)).toBe(true)
+  image.fill(210, 0, 24 * 4)
+  expect(matchesScene(luma, image, true)).toBe(false)
+  expect(matchesScene(luma, image, false)).toBe(true)
+  image.fill(180)
+  expect(matchesScene(luma, image, false)).toBe(false)
+})
 
 test('a slow inference keeps its exact image and jumps to the latest frame', () => {
   const ring = new FrameRing(() => ({ pixels: '' }))

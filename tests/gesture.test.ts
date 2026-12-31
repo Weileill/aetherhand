@@ -193,6 +193,24 @@ test('detection order and temporary side labels never transfer a grab to a nearb
   expect(r.step([other]).point?.x).toBeCloseTo(500, 2)
 })
 
+test('a delayed frame needs the same wrist and a clear grip or release', () => {
+  const held = () => {
+    const r = new Replay()
+    r.mode = 'throw'
+    expect(r.frame({ gap: 0.15 }).action).toBe('down')
+    return r
+  }
+  const open = { x: 422, gap: 0.85 }
+  expect(held().frame({ x: 422, gap: 0.15 }, 325).pinched).toBe(true)
+  expect(held().frame(open, 310).action).toBe('up')
+  expect(held().frame({ ...open, x: 590 }, 310).action).toBe('cancel')
+  expect(held().frame({ ...open, side: 'left' }, 310).action).toBe('cancel')
+  expect(held().frame(open, 445).action).toBe('cancel')
+  const lost = held()
+  lost.step([], 60)
+  expect(lost.frame(open, 250).action).toBe('cancel')
+})
+
 test('a pause in delivery cancels an old drag, but slow continuous samples stay connected', () => {
   const r = new Replay()
   r.frame({ gap: 0.16 })

@@ -1,4 +1,4 @@
-import { HandTracker, type Track } from '../hand'
+import { HandTracker, opened, type Track } from '../hand'
 import { coast } from './predict'
 import type { Point, RawHand } from '../types'
 
@@ -18,7 +18,6 @@ export interface Finger {
 const PINCH = 0.25
 const RELEASE = 0.4
 type Interaction = 'throw' | 'tool'
-const opened = (hand: Track) => hand.gap >= 0.66 && hand.span >= 0.52
 
 // During a forward flick the fingertips can overlap in projection as the
 // thumb rolls past the index. Require a coordinated wrist lift, hand speed
@@ -217,7 +216,8 @@ export class GestureEngine {
     height: number,
     mode: Interaction = 'tool',
   ): Finger {
-    const hand = this.tracker.update(hands, timeMs, width, height, this.holding === 'throw' ? 190 : 120)
+    const holding = this.holding === 'throw'
+    const hand = this.tracker.update(hands, timeMs, width, height, holding ? 190 : 120, holding)
     if (!hand || (this.owner !== null && this.owner !== hand.id)) {
       const action = this.holding ? 'cancel' : null
       if (this.holding) {

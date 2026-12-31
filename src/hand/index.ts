@@ -87,6 +87,8 @@ function distance(a: Point, b: Point) {
   return Math.hypot(a.x - b.x, a.y - b.y)
 }
 
+export const opened = ({ gap, span }: Pick<Candidate, 'gap' | 'span'>) => gap >= 0.66 && span >= 0.52
+
 export interface Track extends Candidate {
   id: number
   time: number
@@ -110,10 +112,17 @@ export class HandTracker {
     this.velocity = { x: 0, y: 0 }
   }
 
-  update(hands: RawHand[], time: number, width: number, height: number, graceMs = GRACE_MS): Track | null {
+  update(
+    hands: RawHand[],
+    time: number,
+    width: number,
+    height: number,
+    graceMs = GRACE_MS,
+    holding = false,
+  ): Track | null {
     const elapsed = this.primary ? time - this.primary.time : 0
     // Distinguish an actual missing sample from a slow but continuous stream.
-    if (elapsed < 0 || elapsed > (this.lost ? graceMs : 250)) this.reset()
+    if (elapsed < 0 || elapsed > (this.lost ? graceMs : holding ? 420 : 250)) this.reset()
     const prior = this.primary
     const dt = prior ? elapsed / 1000 : 0
     const expected = prior && {
@@ -132,6 +141,16 @@ export class HandTracker {
         continue
       let cost = -hand.confidence - hand.size / Math.min(width, height)
       if (prior && expected) {
+        // A render hitch can interrupt delivery without a missing detection.
+        // A stable grip can continue. An explicit release must match the wrist
+        // more closely, since opening the thumb moves the pinch midpoint.
+        if (elapsed > 250) {
+          if (hand.side !== prior.side || hand.confidence < 0.7 || Math.abs(hand.size / prior.size - 1) > 0.2)
+            continue
+          const wrist = distance(hand.wrist, prior.wrist) / prior.size
+          const steady = hand.gap <= 0.56 && wrist < 0.4 && distance(hand.grip, prior.grip) < prior.size * 0.45
+          if (!steady && !(wrist < 0.22 && opened(hand))) continue
+        }
         const gap = distance(hand.wrist, expected) / prior.size
         if (gap > 1.25 + dt * 17) continue
         cost = gap + (prior.side === hand.side ? 0 : 0.23) + 0.25 * Math.abs(hand.size / prior.size - 1)

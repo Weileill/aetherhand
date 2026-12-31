@@ -55,6 +55,12 @@ test('quality returns after a hot phase, and backs off if that was too early', (
   expect(changes).toBeLessThan(12)
 })
 
+test('sustained single-digit frame rates do not have to fill a 30-frame window', () => {
+  const q = new Quality()
+  for (const ms of [180, 16, 185, 120, 230]) q.sample(ms)
+  expect(q.level).toBe(1)
+})
+
 test('a stored level is validated', () => {
   expect(new Quality(NaN).level).toBe(0)
   expect(new Quality(9).level).toBe(3)
